@@ -43,10 +43,10 @@ Edit local notes and SSH files, preview equations, revisit earlier versions and 
 
 This release requires an **Apple Silicon Mac (arm64)** running **macOS 13 or later**.
 
-1. Download `7note-v1.1.0-arm64.dmg` from the [v1.1.0 release](https://github.com/Sherry0010/7note/releases/tag/v1.1.0). Run `shasum -a 256 7note-v1.1.0-arm64.dmg` and compare the SHA-256 checksum with the one on the release page.
+1. Download [7note-v1.1.0-arm64.dmg](https://github.com/Sherry0010/7note/releases/download/v1.1.0/7note-v1.1.0-arm64.dmg). Run `shasum -a 256 7note-v1.1.0-arm64.dmg` and compare the SHA-256 checksum with the one on the [v1.1.0 release page](https://github.com/Sherry0010/7note/releases/tag/v1.1.0).
 2. **Before upgrading, save all changes, especially SSH documents, and quit the old app.** Open the DMG and drag `7note.app` to Applications.
 3. This build is ad hoc signed and has no Apple notarization. If macOS cannot verify the developer on first launch, confirm the download source and checksum before choosing **Open Anyway** for 7note in **System Settings → Privacy & Security**.
-4. If you are switching from upstream, install this fork manually the first time. Afterwards, use **7note → 检查更新…** (Check for Updates) to get [new releases from Sherry0010/7note](https://github.com/Sherry0010/7note/releases/latest).
+4. After installation, choose **7note → 检查更新…** (Check for Updates) to get the [latest release from Sherry0010/7note](https://github.com/Sherry0010/7note/releases/latest).
 
 ## Version history and recovery
 
@@ -120,6 +120,10 @@ npm --prefix web ci
 
 Build products go into `build/`. The scripts leave the installed copy of 7note in Applications untouched.
 
-## Credits and license
+## Project origins and acknowledgments
 
-This fork is based on [the original 7note by Z7777777ZZ](https://github.com/Z7777777ZZ/7note) and distributed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). Thanks to the original author and all contributors.
+This project builds on [Z7777777ZZ/7note](https://github.com/Z7777777ZZ/7note). Sherry0010 now maintains and releases it independently. This edition adds version history and automatic backups and improves remote editing over SSH.
+
+Thank you to the original author, Z7777777ZZ, and everyone who contributed to the original project.
+
+This project is distributed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).

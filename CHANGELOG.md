@@ -18,10 +18,10 @@
 
 ### 升级提示
 
-请先保存编辑中的 SSH 文档并退出旧版。远程会话在 Mac 上只记录连接与文件位置等信息，断线期间尚未上传的正文只保留在内存中。首次切换到此分支需手动安装 DMG。
+请先保存编辑中的 SSH 文档并退出旧版。远程会话在 Mac 上只记录连接与文件位置等信息，断线期间尚未上传的正文只保留在内存中。首次安装请下载 DMG，之后可在应用内检查更新。
 
 ### English
 
 This release requires an Apple Silicon Mac running macOS 13 or later. It adds per-document Markdown snapshots, scheduled backups, and recovery with a pre-restore copy. SSH history stays on the server. Remote tabs report external changes and conflicts, refresh images independently, and reconnect after unexpected disconnects. Saves preserve permissions and detect rapid edits. Undo and redo are isolated by tab, and empty paragraphs use real line breaks.
 
-Save SSH edits before upgrading. Offline edits remain in memory until uploaded. Install the DMG manually when switching to this fork.
+Save SSH edits before upgrading. Offline edits remain in memory until uploaded. Use the DMG for the first installation, then check for updates in the app.

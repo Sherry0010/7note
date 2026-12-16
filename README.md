@@ -43,10 +43,10 @@
 
 本版本适用于运行 **macOS 13 及以上** 的 **Apple Silicon（M 系列芯片）Mac**。
 
-1. 从 [v1.1.0 发布页](https://github.com/Sherry0010/7note/releases/tag/v1.1.0) 下载 `7note-v1.1.0-arm64.dmg`。建议用 `shasum -a 256 7note-v1.1.0-arm64.dmg` 计算 SHA-256，与发布页上的校验值核对。
+1. 下载 [7note-v1.1.0-arm64.dmg](https://github.com/Sherry0010/7note/releases/download/v1.1.0/7note-v1.1.0-arm64.dmg)。建议用 `shasum -a 256 7note-v1.1.0-arm64.dmg` 计算 SHA-256，与 [v1.1.0 发布页](https://github.com/Sherry0010/7note/releases/tag/v1.1.0)上的校验值核对。
 2. **覆盖升级前，先保存所有修改，尤其是 SSH 文档，并退出旧版。** 打开 DMG，将 `7note.app` 拖入「应用程序」文件夹。
 3. 本版本使用临时签名（ad hoc），未经 Apple 公证。首次启动若提示无法验证开发者，确认来源和校验值后，可在「系统设置 → 隐私与安全性」中为 7note 选择「仍要打开」。
-4. 从上游版本切换到本分支时，请先手动安装。之后可通过「7note → 检查更新…」获取 [Sherry0010/7note 的新版本](https://github.com/Sherry0010/7note/releases/latest)。
+4. 安装后，可通过「7note → 检查更新…」获取 [Sherry0010/7note 的最新版本](https://github.com/Sherry0010/7note/releases/latest)。
 
 ## 版本历史与恢复
 
@@ -120,6 +120,10 @@ npm --prefix web ci
 
 构建产物位于 `build/`，脚本不会替换「应用程序」中已安装的 7note。
 
-## 致谢与许可
+## 项目来源与致谢
 
-本分支基于 [Z7777777ZZ 的原版 7note](https://github.com/Z7777777ZZ/7note)，遵循 [GNU General Public License v3.0（GPL-3.0）](LICENSE)。感谢原作者和所有贡献者。
+本项目基于 [Z7777777ZZ/7note](https://github.com/Z7777777ZZ/7note) 继续开发，现由 Sherry0010 独立维护和发布。此版本新增了版本历史和自动备份，并改进了 SSH 远程编辑体验。
+
+感谢原作者 Z7777777ZZ 和原项目的所有贡献者。
+
+本项目遵循 [GNU General Public License v3.0（GPL-3.0）](LICENSE)。
