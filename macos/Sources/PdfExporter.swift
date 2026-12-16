@@ -25,6 +25,7 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
         )
 
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.setURLSchemeHandler(LocalImageSchemeHandler(), forURLScheme: "localimg")
         cfg.setURLSchemeHandler(RemoteImageSchemeHandler(), forURLScheme: "remoteimg")
         self.webView = WKWebView(frame: frame, configuration: cfg)

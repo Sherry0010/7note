@@ -119,13 +119,30 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     var getWindowCount: (() -> Int)?
 
     private let initialSessionOverride: [String: Any]?
+    private let sessions: SessionStore
+    private let versions: VersionStore
     private static let defaultDirKey = "defaultNotesDir"
     private static let defaultPdfDirKey = "defaultPdfDir"
     private static let defaultDocxDirKey = "defaultDocxDir"
+    // All windows use the same index. Do not block WebKit on SQLite or snapshot I/O.
+    private static let versionQueue = DispatchQueue(label: "7note.versions", qos: .utility)
+    private var pendingFlushes: [String: (Bool) -> Void] = [:]
 
-    init(windowId: String, initialSessionOverride: [String: Any]? = nil) {
+    func requestCloseFlush(_ completion: @escaping (Bool) -> Void) {
+        let token = UUID().uuidString
+        pendingFlushes[token] = completion
+        sendCommand(type: "prepareClose", payload: token)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            self?.pendingFlushes.removeValue(forKey: token)?(false)
+        }
+    }
+
+    init(windowId: String, initialSessionOverride: [String: Any]? = nil,
+         sessions: SessionStore = .shared, versions: VersionStore = .shared) {
         self.windowId = windowId
         self.initialSessionOverride = initialSessionOverride
+        self.sessions = sessions
+        self.versions = versions
         super.init()
     }
 
@@ -144,27 +161,58 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
         case "loadSession":
             if let override = initialSessionOverride {
-                var merged = SessionStore.shared.loadPreferences()
+                var merged = sessions.loadPreferences()
                 for (k, v) in override { merged[k] = v }
                 merged["windowId"] = windowId
                 merged["windowCount"] = getWindowCount?() ?? 1
                 reply(callbackId, result: merged)
-            } else if var saved = SessionStore.shared.loadWindowSession(windowId: windowId) {
+            } else if var saved = sessions.loadWindowSession(windowId: windowId) {
                 saved["windowId"] = windowId
                 saved["windowCount"] = getWindowCount?() ?? 1
                 reply(callbackId, result: saved)
             } else {
-                var prefs = SessionStore.shared.loadPreferences()
+                var prefs = sessions.loadPreferences()
                 prefs["windowId"] = windowId
                 prefs["windowCount"] = getWindowCount?() ?? 1
                 reply(callbackId, result: prefs)
             }
 
         case "saveSession":
-            if let dict = payload as? [String: Any] {
-                SessionStore.shared.saveWindowSession(windowId: windowId, payload: dict)
-            }
+            let saved = (payload as? [String: Any]).map {
+                sessions.saveWindowSession(windowId: windowId, payload: $0)
+            } ?? false
+            reply(callbackId, result: saved)
+
+        case "closePrepared":
             reply(callbackId, result: true)
+            if let data = payload as? [String: Any], let token = data["token"] as? String {
+                pendingFlushes.removeValue(forKey: token)?(data["success"] as? Bool ?? false)
+            }
+
+        case "versions":
+            guard let request = payload as? [String: Any] else {
+                reply(callbackId, result: nil, error: "无效的版本请求")
+                return
+            }
+            Self.versionQueue.async {
+                do {
+                    let result: [String: Any]
+                    if (request["key"] as? String)?.hasPrefix("ssh:") == true {
+                        result = try RemoteVersionStore().handle(request, legacy: self.versions)
+                    } else {
+                        guard (request["newKey"] as? String)?.hasPrefix("ssh:") != true else {
+                            self.reply(callbackId, result: nil, error: "不能将本地版本关联到 SSH 文档")
+                            return
+                        }
+                        var local = request
+                        local["preserveLegacySSH"] = true
+                        result = try self.versions.handle(local)
+                    }
+                    self.reply(callbackId, result: result)
+                } catch {
+                    self.reply(callbackId, result: nil, error: error.localizedDescription)
+                }
+            }
 
         case "detachTab":
             if let dict = payload as? [String: Any] {
@@ -237,7 +285,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
         case "confirmCloseUnsaved":
             let title = (payload as? [String: Any])?["title"] as? String ?? "未命名草稿"
-            presentCloseAlert(title: title) { choice in
+            let backup = (payload as? [String: Any])?["backup"] as? Bool ?? false
+            presentCloseAlert(title: title, backup: backup) { choice in
                 self.reply(callbackId, result: choice)
             }
 
@@ -400,8 +449,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             if let dict = payload as? [String: Any], let hostId = dict["hostId"] as? String {
                 let password = dict["password"] as? String
                 let saveToKeychain = (dict["saveToKeychain"] as? Bool) ?? false
+                let automatic = (dict["automatic"] as? Bool) ?? false
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let res = SSHManager.shared.connect(hostId: hostId, password: password, saveToKeychain: saveToKeychain)
+                    let res = SSHManager.shared.connect(hostId: hostId, password: password,
+                                                        saveToKeychain: saveToKeychain, automatic: automatic)
                     DispatchQueue.main.async { self.reply(callbackId, result: res) }
                 }
             } else {
@@ -416,6 +467,26 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 }
             } else {
                 reply(callbackId, result: ["ok": false])
+            }
+
+        case "sshHealth":
+            if let hostId = (payload as? [String: Any])?["hostId"] as? String {
+                DispatchQueue.global(qos: .utility).async {
+                    self.reply(callbackId, result: SSHManager.shared.health(hostId: hostId))
+                }
+            } else {
+                reply(callbackId, result: ["connected": false, "error": "缺少主机 ID"])
+            }
+
+        case "sshCheckFiles":
+            if let dict = payload as? [String: Any], let hostId = dict["hostId"] as? String {
+                let paths = dict["paths"] as? [String] ?? []
+                let images = dict["images"] as? [String] ?? []
+                DispatchQueue.global(qos: .utility).async {
+                    self.reply(callbackId, result: SSHManager.shared.checkFiles(hostId: hostId, paths: paths, images: images))
+                }
+            } else {
+                reply(callbackId, result: ["ok": false, "error": "缺少主机 ID"])
             }
 
         case "sshListDir":
@@ -461,13 +532,15 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                let content = dict["content"] as? String {
                 let expectedMtime = dict["expectedMtime"] as? Int
                 let force = (dict["force"] as? Bool) ?? false
+                let expectedRevision = dict["expectedRevision"] as? String
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = SSHManager.shared.writeRemoteFile(
                         hostId: hostId,
                         remotePath: path,
                         content: content,
                         expectedMtime: expectedMtime,
-                        force: force
+                        force: force,
+                        expectedRevision: expectedRevision
                     )
                     DispatchQueue.main.async { self.reply(callbackId, result: res) }
                 }
@@ -489,6 +562,17 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             }
 
         case "checkUpdates":
+            // The nonpersistent web views do not share localStorage. Keep the
+            // existing 12-hour throttle across windows without persisting pages.
+            if (payload as? [String: Any])?["automatic"] as? Bool == true {
+                let key = "sevenNote.lastAutoUpdateCheck"
+                let now = Date().timeIntervalSince1970
+                if now - UserDefaults.standard.double(forKey: key) < 12 * 3600 {
+                    reply(callbackId, result: ["ok": true, "hasUpdate": false])
+                    return
+                }
+                UserDefaults.standard.set(now, forKey: key)
+            }
             UpdateManager.shared.checkForUpdates { [weak self] res in
                 DispatchQueue.main.async {
                     self?.reply(callbackId, result: res)
@@ -791,7 +875,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         let isDefault = defaultAppURL?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL
             || defaultAppURL?.lastPathComponent == "7note.app"
         let defaultAppName = defaultAppURL?.deletingPathExtension().lastPathComponent ?? "未设置"
-        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
+        let version = UpdateManager.shared.currentVersion
 
         return [
             "notesDir": notesDir,
@@ -1026,10 +1110,12 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private func presentCloseAlert(title: String, completion: @escaping (String) -> Void) {
+    private func presentCloseAlert(title: String, backup: Bool, completion: @escaping (String) -> Void) {
         let alert = NSAlert()
         alert.messageText = "是否保存对「\(title)」的更改？"
-        alert.informativeText = "如果不保存，当前标签页未写入文件的内容将会丢失。"
+        alert.informativeText = backup
+            ? "选择「不保存」不会写回原文件。版本历史会保留文字和图片链接，不保留内嵌图片。"
+            : "如果不保存，当前标签页未写入文件的内容可能会丢失。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "不保存")

@@ -39,11 +39,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        guard !windowControllers.isEmpty else { return .terminateNow }
+        isTerminating = true
+        let group = DispatchGroup()
+        var failed = false
+        for controller in windowControllers {
+            group.enter()
+            controller.prepareForClose { success in
+                if !success { failed = true }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            let proceed = !failed || MainWindowController.confirmCloseWithoutBackup(quitting: true)
+            if !proceed {
+                self.isTerminating = false
+                self.windowControllers.forEach { $0.cancelClose() }
+            }
+            sender.reply(toApplicationShouldTerminate: proceed)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
-        for ctrl in windowControllers {
-            ctrl.bridge.sendCommand(type: "flushSession")
-        }
         SSHManager.shared.disconnectAll()
     }
 
@@ -236,6 +257,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(withTitle: "保存", action: #selector(cmdSave), keyEquivalent: "s")
         let saveAs = fileMenu.addItem(withTitle: "另存为...", action: #selector(cmdSaveAs), keyEquivalent: "S")
         saveAs.keyEquivalentModifierMask = [.command, .shift]
+        let quickBackup = fileMenu.addItem(withTitle: "快速备份", action: #selector(cmdQuickBackup), keyEquivalent: "s")
+        quickBackup.keyEquivalentModifierMask = [.command, .option]
+        let versions = fileMenu.addItem(withTitle: "版本历史…", action: #selector(cmdShowVersionHistory), keyEquivalent: "h")
+        versions.keyEquivalentModifierMask = [.command, .control]
+        fileMenu.addItem(.separator())
         let exportPdf = fileMenu.addItem(withTitle: "导出 PDF...", action: #selector(cmdExportPdf), keyEquivalent: "E")
         exportPdf.keyEquivalentModifierMask = [.command, .shift]
         let exportDocx = fileMenu.addItem(withTitle: "导出标准 Word (.docx)...", action: #selector(cmdExportDocx), keyEquivalent: "e")
@@ -366,6 +392,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func cmdOpenFile() { activeController?.bridge.sendCommand(type: "openFile") }
     @objc private func cmdSave() { activeController?.bridge.sendCommand(type: "save") }
     @objc private func cmdSaveAs() { activeController?.bridge.sendCommand(type: "saveAs") }
+    @objc private func cmdQuickBackup() { activeController?.bridge.sendCommand(type: "quickBackup") }
+    @objc private func cmdShowVersionHistory() { activeController?.bridge.sendCommand(type: "showVersionHistory") }
     @objc private func cmdExportPdf() { activeController?.bridge.sendCommand(type: "exportPdf") }
     @objc private func cmdExportDocx() { activeController?.bridge.sendCommand(type: "exportDocx") }
     @objc private func cmdChooseDefaultDir() { activeController?.bridge.chooseDefaultDirectory() }

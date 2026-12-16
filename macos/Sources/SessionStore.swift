@@ -5,11 +5,16 @@ final class SessionStore {
     static let shared = SessionStore()
 
     private let fileURL: URL
+    var dataDirectory: URL { fileURL.deletingLastPathComponent() }
     private let lock = NSLock()
 
-    private init() {
+    private convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("7note", isDirectory: true)
+        self.init(directory: dir)
+    }
+
+    init(directory dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("session.json")
     }
@@ -22,12 +27,13 @@ final class SessionStore {
         return dict
     }
 
-    private func writeRoot(_ dict: [String: Any]) {
+    @discardableResult
+    private func writeRoot(_ dict: [String: Any]) -> Bool {
         guard JSONSerialization.isValidJSONObject(dict),
               let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) else {
-            return
+            return false
         }
-        try? data.write(to: fileURL, options: .atomic)
+        return (try? data.write(to: fileURL, options: .atomic)) != nil
     }
 
     /// Returns saved window IDs on app launch (migrates legacy single-window sessions automatically).
@@ -83,7 +89,8 @@ final class SessionStore {
     }
 
     /// Saves a single window's tab state + updates global shared preferences atomically.
-    func saveWindowSession(windowId: String, payload: [String: Any]) {
+    @discardableResult
+    func saveWindowSession(windowId: String, payload: [String: Any]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         var root = readRoot()
@@ -92,12 +99,25 @@ final class SessionStore {
         for key in ["theme", "fontSize", "editorWidth", "autoSaveFiles", "docxFirstLineIndent", "docxStripColors", "language", "sidebarOpen", "formatBarOpen", "immersiveMode", "outlineCollapsed", "filesCollapsed"] {
             if let v = payload[key] { prefs[key] = v }
         }
+        if let ssh = payload["ssh"] as? [String: Any] { prefs["ssh"] = ssh }
+        if let backup = payload["backup"] as? [String: Any] { prefs["backup"] = backup }
         root["prefs"] = prefs
 
         var windows = (root["windows"] as? [[String: Any]]) ?? []
         var entry: [String: Any] = ["windowId": windowId]
         if let activeTabId = payload["activeTabId"] { entry["activeTabId"] = activeTabId }
-        if let tabs = payload["tabs"] { entry["tabs"] = tabs }
+        if let tabs = payload["tabs"] as? [[String: Any]] {
+            // The session is a locator, never a disk cache of SSH text.
+            entry["tabs"] = tabs.map { tab -> [String: Any] in
+                guard tab["remote"] is [String: Any] else { return tab }
+                var reference = tab
+                reference.removeValue(forKey: "content")
+                reference.removeValue(forKey: "savedContent")
+                reference.removeValue(forKey: "restorePending")
+                reference["awaitingRemote"] = true
+                return reference
+            }
+        }
 
         if let idx = windows.firstIndex(where: { ($0["windowId"] as? String) == windowId }) {
             windows[idx] = entry
@@ -109,7 +129,7 @@ final class SessionStore {
         root.removeValue(forKey: "tabs")
         root.removeValue(forKey: "activeTabId")
 
-        writeRoot(root)
+        return writeRoot(root)
     }
 
     /// Removes a closed secondary window from persisted sessions (keeps the last window so relaunch restores it).

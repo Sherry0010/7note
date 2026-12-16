@@ -1,18 +1,26 @@
 import { Editor, Extension, InputRule, Mark } from '@tiptap/core';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import Image from '@tiptap/extension-image';
+import Paragraph from '@tiptap/extension-paragraph';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
 import { Placeholder } from '@tiptap/extensions';
 import { Markdown } from '@tiptap/markdown';
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { closeHistory } from '@tiptap/pm/history';
+import { EditorState, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import { common, createLowlight } from 'lowlight';
 import { BlockMath, closeMathPopover, InlineMath } from './math';
-import type { CopiedFormat, FormattingState, OutlineItem } from './types';
+import type { CopiedFormat, FormattingState, NoteTab, OutlineItem } from './types';
 
 const lowlight = createLowlight(common);
+
+// The document renderer already joins blocks with two LFs. An empty block
+// needs no extra text, even when the preceding paragraph is also empty.
+const PlainParagraph = Paragraph.extend({
+  renderMarkdown: (node, helpers) => helpers.renderChildren(node.content ?? []),
+});
 
 const LANGUAGES = [
   'plaintext',
@@ -202,8 +210,7 @@ type HeadingFoldMeta =
   | { type: 'toggle'; pos: number }
   | { type: 'toggleAll'; fold: boolean }
   | { type: 'unfoldPos'; pos: number }
-  | { type: 'setIndices'; indices: number[] }
-  | { type: 'reset' };
+  | { type: 'setIndices'; indices: number[] };
 
 const headingFoldPluginKey = new PluginKey<Set<number>>('sevenNoteHeadingFold');
 
@@ -277,10 +284,6 @@ const HeadingFold = Extension.create({
           init: () => new Set<number>(),
           apply(tr, prev, _oldState, newState) {
             const meta = tr.getMeta(headingFoldPluginKey) as HeadingFoldMeta | undefined;
-            if (meta?.type === 'reset') {
-              return new Set<number>();
-            }
-
             let next = prev;
             if (tr.docChanged && prev.size > 0) {
               const mapped = new Set<number>();
@@ -520,6 +523,14 @@ function resolveDisplayImageSrc(rawSrc: string, baseDir: string | null, remoteHo
 
 let activeImageBaseDir: string | null = null;
 let activeRemoteHostId: string | null = null;
+const imageSources = new WeakMap<HTMLImageElement, { raw: string; url: string }>();
+
+function setImageSource(img: HTMLImageElement, raw: string): void {
+  const url = resolveDisplayImageSrc(raw, activeImageBaseDir, activeRemoteHostId);
+  // A width/alt edit must not drop the revision from a refreshed preview.
+  if (imageSources.get(img)?.url !== url) img.src = url;
+  imageSources.set(img, { raw, url });
+}
 
 type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 const RESIZE_DIRS: ResizeDir[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
@@ -574,9 +585,7 @@ const GeminiImage = Image.extend({
       badge.className = 'image-size-badge';
 
       const applyAttrs = (n: typeof node) => {
-        const rawSrc = String(n.attrs.src ?? '');
-        const resolved = resolveDisplayImageSrc(rawSrc, activeImageBaseDir, activeRemoteHostId);
-        if (img.getAttribute('src') !== resolved) img.src = resolved;
+        setImageSource(img, String(n.attrs.src ?? ''));
         if (n.attrs.alt) img.alt = String(n.attrs.alt);
         else img.removeAttribute('alt');
         if (n.attrs.title) img.title = String(n.attrs.title);
@@ -889,6 +898,8 @@ export interface MarkdownEditorOptions {
 
 export class MarkdownEditor {
   readonly editor: Editor;
+  // Keep one mounted view, but never share its document, selection or undo stacks.
+  private readonly tabStates = new WeakMap<NoteTab, { markdown: string; state: EditorState }>();
   private suppressUpdate = false;
 
   constructor(opts: MarkdownEditorOptions) {
@@ -897,11 +908,13 @@ export class MarkdownEditor {
       extensions: [
         StarterKit.configure({
           codeBlock: false,
+          paragraph: false,
           link: {
             openOnClick: false,
             autolink: true,
           },
         }),
+        PlainParagraph,
         GeminiCodeBlock.configure({
           lowlight,
           defaultLanguage: null,
@@ -1023,8 +1036,45 @@ export class MarkdownEditor {
     activeRemoteHostId = hostId;
   }
 
+  private *remoteImages(): Generator<{ img: HTMLImageElement; path: string; url: URL }> {
+    if (!activeRemoteHostId) return;
+    for (const img of this.editor.view.dom.querySelectorAll<HTMLImageElement>('.image-node img')) {
+      const src = imageSources.get(img)?.url;
+      if (!src?.startsWith('remoteimg://')) continue;
+      let url: URL;
+      try {
+        url = new URL(src);
+      } catch {
+        continue;
+      }
+      const path = url.searchParams.get('path');
+      if (url.searchParams.get('host') === activeRemoteHostId && path?.startsWith('/')) yield { img, path, url };
+    }
+  }
+
+  remoteImagePaths(): string[] {
+    return [...new Set(Array.from(this.remoteImages(), image => image.path))];
+  }
+
+  // Change only the node view. Neither the stored link nor the undo/dirty state changes.
+  refreshRemoteImages(revisions: Record<string, string>): void {
+    for (const { img, path, url } of this.remoteImages()) {
+      const rev = revisions[path];
+      if (!rev) continue;
+      url.searchParams.set('rev', rev);
+      // URLComponents on macOS reads '+' as a literal plus, unlike URLSearchParams.
+      const next = url.href.replace(/\+/g, '%20');
+      if (img.src !== next || (rev !== 'missing' && img.complete && !img.naturalWidth)) img.src = next;
+    }
+  }
+
   getMarkdown(): string {
-    return this.editor.getMarkdown().replace(/\u00a0/g, ' ');
+    const { doc } = this.editor.state;
+    // Tiptap's serialize() collapses whitespace-only documents to "".
+    if (doc.childCount > 1 && doc.content.content.every(n => n.type.name === 'paragraph' && !n.content.size)) {
+      return '\n\n'.repeat(doc.childCount - 1);
+    }
+    return this.editor.getMarkdown();
   }
 
   getPlainText(): string {
@@ -1108,35 +1158,57 @@ export class MarkdownEditor {
     return clone.innerHTML;
   }
 
-  setMarkdown(markdown: string): void {
+  rememberTab(tab: NoteTab): void {
+    this.tabStates.set(tab, { markdown: tab.content, state: this.editor.state });
+  }
+
+  loadTab(tab: NoteTab): void {
     closeMathPopover();
+    const cached = this.tabStates.get(tab);
+    if (cached && cached.markdown === tab.content) {
+      // A rapid switch back starts a new typing group. Search belongs to the window.
+      const tr = closeHistory(cached.state.tr).setMeta(searchPluginKey, { query: '', activeIndex: 0 });
+      this.editor.view.updateState(cached.state.apply(tr));
+      // ProseMirror can reuse an identical image node for a tab in another directory.
+      for (const img of this.editor.view.dom.querySelectorAll<HTMLImageElement>('.image-node img')) {
+        const src = imageSources.get(img);
+        if (src) setImageSource(img, src.raw);
+      }
+      return;
+    }
+
+    // A new file, source edit or external reload needs a new history baseline.
+    // emitUpdate alone silences callbacks but still records a replace-all step.
+    this.tabStates.delete(tab);
     this.suppressUpdate = true;
     try {
-      this.editor.commands.setContent(markdown || '', {
-        contentType: 'markdown',
-        emitUpdate: false,
-      });
-      const tr = this.editor.state.tr.setMeta(headingFoldPluginKey, { type: 'reset' } satisfies HeadingFoldMeta);
-      this.editor.view.dispatch(tr);
+      this.editor.view.updateState(EditorState.create({
+        schema: this.editor.schema,
+        plugins: this.editor.state.plugins,
+      }));
+      // For an all-newline file the parser only counts separators. Include
+      // the initial empty paragraph as well, so every Enter survives reopen.
+      const markdown = /^[\r\n]+$/.test(tab.content) ? '\n\n' + tab.content : tab.content;
+      this.editor.chain()
+        .setMeta('addToHistory', false)
+        .setContent(markdown, { contentType: 'markdown', emitUpdate: false })
+        .run();
+      if (cached) this.restoreFolds(cached.state);
     } finally {
       this.suppressUpdate = false;
     }
   }
 
-  getFoldedHeadingIndices(): number[] {
-    const folded = headingFoldPluginKey.getState(this.editor.state);
-    if (!folded || folded.size === 0) return [];
-    const headingBlocks = inspectTopLevelBlocks(this.editor.state.doc).filter(
+  private restoreFolds(previous: EditorState): void {
+    const folded = headingFoldPluginKey.getState(previous);
+    if (!folded?.size) return;
+    const headingBlocks = inspectTopLevelBlocks(previous.doc).filter(
       (b) => b.isHeading && b.level >= 1 && b.level <= 5,
     );
     const indices: number[] = [];
     headingBlocks.forEach((b, idx) => {
       if (folded.has(b.pos)) indices.push(idx);
     });
-    return indices;
-  }
-
-  setFoldedHeadingIndices(indices: number[]): void {
     const tr = this.editor.state.tr.setMeta(headingFoldPluginKey, {
       type: 'setIndices',
       indices,

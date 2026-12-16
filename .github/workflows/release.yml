@@ -1,9 +1,8 @@
-name: Release macOS Universal Build
+name: Release macOS Apple Silicon
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -11,76 +10,28 @@ permissions:
 
 jobs:
   build-and-release:
+    if: github.ref_type == 'tag' && github.repository == 'Sherry0010/7note'
     runs-on: macos-15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+          cache: npm
           cache-dependency-path: web/package-lock.json
-
-      - name: Build Universal macOS App, ZIP & DMG
+      - name: Build and verify Apple Silicon packages
         run: |
-          chmod +x scripts/package_dmg.sh
+          npm --prefix web ci --ignore-scripts --no-audit --no-fund
           ./scripts/package_dmg.sh
-
-      - name: Compute release metadata & latest.json
-        id: meta
+          (cd build && shasum -a 256 -c SHA256SUMS.txt)
+          hdiutil verify "build/7note-$GITHUB_REF_NAME-arm64.dmg"
+      - name: Publish tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" macos/Info.plist)
-          ZIP_FILE="build/7note-v${VERSION}-universal.zip"
-          DMG_FILE="build/7note-v${VERSION}-universal.dmg"
-          LATEST_DMG="build/7note-universal.dmg"
-          LATEST_JSON="build/latest.json"
-          cp "$DMG_FILE" "$LATEST_DMG"
-          SHA256=$(shasum -a 256 "$ZIP_FILE" | awk '{print $1}')
-          PUBDATE=$(date -u +"%Y-%m-%d")
-          python3 - "$VERSION" "$PUBDATE" "$SHA256" "$LATEST_JSON" <<'PY'
-          import json, sys
-          ver, pub, sha, out = sys.argv[1:5]
-          data = {
-              "version": ver,
-              "pubDate": pub,
-              "notes": f"7note v{ver} (macOS Universal · Apple Silicon & Intel)\n- 零限流检查更新与一键升级\n- 体验优化与稳定性提升",
-              "url": f"https://github.com/Z7777777ZZ/7note/releases/download/v{ver}/7note-v{ver}-universal.zip",
-              "htmlUrl": f"https://github.com/Z7777777ZZ/7note/releases/tag/v{ver}",
-              "sha256": sha,
-          }
-          with open(out, "w", encoding="utf-8") as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-          PY
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
-          echo "dmg_file=$DMG_FILE" >> "$GITHUB_OUTPUT"
-          echo "latest_dmg=$LATEST_DMG" >> "$GITHUB_OUTPUT"
-          echo "latest_json=$LATEST_JSON" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "7note v${{ steps.meta.outputs.version }}"
-          body: |
-            ## 7note v${{ steps.meta.outputs.version }} (macOS Universal · Apple Silicon & Intel)
-
-            写字，本该如此轻盈。 / *Writing, effortlessly light.*
-
-            ### 安装方式 / Installation
-            1. 下载下方 `7note-v${{ steps.meta.outputs.version }}-universal.dmg`（或直链 `7note-universal.dmg`），打开后将 `7note.app` 拖入 `Applications`。
-            2. 首次打开如 macOS 提示「无法验证开发者」，在终端执行一次：
-               ```bash
-               xattr -cr /Applications/7note.app
-               ```
-            3. 后续版本支持在应用内 **「7note → 检查更新」** 一键自动下载更新并重启。
-
-            ---
-            - Auto-update ZIP `SHA256: ${{ steps.meta.outputs.sha256 }}`
-          files: |
-            ${{ steps.meta.outputs.dmg_file }}
-            ${{ steps.meta.outputs.zip_file }}
-            ${{ steps.meta.outputs.latest_dmg }}
-            ${{ steps.meta.outputs.latest_json }}
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "7note $GITHUB_REF_NAME · Apple Silicon" --notes-file build/release-notes.md \
+            "build/7note-$GITHUB_REF_NAME-arm64.dmg" "build/7note-$GITHUB_REF_NAME-arm64.zip" \
+            build/7note-arm64.dmg build/latest.json build/SHA256SUMS.txt

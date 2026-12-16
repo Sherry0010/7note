@@ -1,7 +1,7 @@
 {
   "name": "7note-web",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,7 @@
     "@tiptap/core": "^3.35.1",
     "@tiptap/extension-code-block-lowlight": "^3.35.1",
     "@tiptap/extension-image": "^3.35.1",
+    "@tiptap/extension-paragraph": "^3.35.1",
     "@tiptap/extension-table": "^3.35.1",
     "@tiptap/markdown": "^3.35.1",
     "@tiptap/pm": "^3.35.1",

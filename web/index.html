@@ -36,6 +36,11 @@
             <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
           </svg>
         </button>
+        <button id="btn-history" class="icon-btn" title="版本历史 (⌃⌘H)" data-i18n-title="tip.history" aria-label="版本历史" aria-haspopup="dialog">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 4v5h5M3.6 8.7A9 9 0 1 1 3.4 15M12 7v5l3.5 2" />
+          </svg>
+        </button>
         <button id="btn-export" class="icon-btn" title="分享与导出（Word · PDF）" data-i18n-title="tip.export" aria-label="分享与导出" aria-haspopup="true" aria-expanded="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 3v12" />
@@ -200,7 +205,7 @@
             <span>7note</span>
           </div>
           <div class="sidebar-footer-right">
-            <span id="brand-version" class="brand-version">v1.0.2</span>
+            <span id="brand-version" class="brand-version"></span>
             <button id="btn-sidebar-collapse" class="sidebar-collapse-btn" type="button" title="收起侧栏 (⌘\)" data-i18n-title="tip.collapseSidebar" aria-label="收起侧栏">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="15 18 9 12 15 6" />
@@ -331,11 +336,12 @@
           <div class="status-left">
             <span id="status-dot" class="status-dot"></span>
             <span id="status-path" class="status-path"></span>
+            <button id="backup-status" class="hidden" type="button"></button>
           </div>
           <div class="status-right">
-            <button id="btn-live-watch" class="live-watch-btn hidden" type="button" title="开启/关闭远端文件自动监听刷新">
+            <button id="btn-live-watch" class="live-watch-btn hidden" type="button" title="监听当前文件的外部修改" data-i18n-title="ssh.watchTip">
               <span class="live-watch-dot"></span>
-              <span id="live-watch-label" data-i18n="ssh.liveWatch">自动刷新</span>
+              <span id="live-watch-label" data-i18n="ssh.liveWatch">文件监听</span>
             </button>
             <span id="status-words" class="status-words">0 字</span>
             <div class="mode-switch" title="切换渲染 / 源码模式 (⌘/)">
@@ -366,6 +372,19 @@
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
           </svg>
           <span data-i18n="settings.tab.files">文件与导出</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="ssh" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3" />
+            <path d="m6 9 3 3-3 3M12 15h5" />
+          </svg>
+          <span data-i18n="settings.tab.ssh">SSH</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="backup" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4v5h5M3.6 8.7A9 9 0 1 1 3.4 15M12 7v5l3.5 2" />
+          </svg>
+          <span data-i18n="settings.tab.backup">版本与备份</span>
         </button>
         <button class="settings-nav-item" data-settings-tab="system" type="button">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -523,6 +542,9 @@
             </div>
           </section>
 
+          <section class="settings-pane hidden" data-settings-pane="ssh" id="ssh-settings"></section>
+          <section class="settings-pane hidden" data-settings-pane="backup" id="backup-settings"></section>
+
           <!-- Tab 3: System & Shortcuts -->
           <section class="settings-pane hidden" data-settings-pane="system">
             <div class="setting-card">
@@ -587,7 +609,7 @@
                 </svg>
               </div>
               <div class="about-name">7note</div>
-              <div id="about-version" class="about-version">版本 1.0.2</div>
+              <div id="about-version" class="about-version"></div>
               <p class="about-desc" data-i18n="about.tagline">写字，本该如此轻盈。</p>
               <div class="about-actions">
                 <button id="btn-check-updates" class="pill-btn primary" type="button" data-i18n="about.checkUpdate">检查更新</button>
@@ -725,9 +747,9 @@
       </div>
       <div class="update-body">
         <div class="update-version-row">
-          <span id="update-cur-ver" class="update-ver-pill">v1.0.0</span>
+          <span id="update-cur-ver" class="update-ver-pill"></span>
           <span class="update-ver-arrow">→</span>
-          <span id="update-new-ver" class="update-ver-pill latest">v1.0.1</span>
+          <span id="update-new-ver" class="update-ver-pill latest"></span>
         </div>
         <pre id="update-notes" class="update-notes-box"></pre>
         <div id="update-progress-wrap" class="update-progress-wrap hidden">

@@ -1,0 +1,282 @@
+.vh-panel,
+.vh-prompt {
+  position: fixed;
+  margin: auto;
+  inset: 0;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 42px);
+  border-radius: 20px;
+  border: 1px solid var(--g-border);
+  background: var(--g-canvas);
+  color: var(--g-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.23);
+  font-size: 13px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.vh-panel::backdrop,
+.vh-prompt::backdrop {
+  background: rgba(18, 16, 21, 0.32);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+.vh-panel[open] {
+  width: min(1130px, 95vw);
+  height: min(810px, 90vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vh-panel :focus-visible,
+.vh-prompt :focus-visible {
+  outline: 2px solid var(--g-accent);
+  outline-offset: 1px;
+}
+
+.vh-panel .pill-btn,
+.vh-prompt .pill-btn {
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+.vh-panel .pill-btn.primary,
+.vh-prompt .pill-btn.primary {
+  background: var(--g-accent);
+  color: var(--g-canvas);
+}
+
+.vh-heading,
+.vh-tools,
+.vh-left footer,
+.vh-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.vh-heading {
+  padding: 12px 14px 12px 22px;
+  border-bottom: 1px solid var(--g-border-soft);
+}
+
+.vh-heading strong {
+  font-size: 15px;
+  font-weight: 650;
+  flex-shrink: 0;
+}
+
+#version-doc {
+  min-width: 0;
+  max-width: 48%;
+  margin-right: auto;
+  padding: 5px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--g-text-sec);
+  border: 1px solid var(--g-border-soft);
+  border-radius: 9px;
+  background: var(--g-chrome);
+  text-overflow: ellipsis;
+}
+
+.vh-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(196px, 26%, 278px);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.vh-left {
+  display: flex;
+  flex-direction: column;
+}
+
+.vh-tools {
+  padding: 14px 22px 10px;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--g-text-sec);
+}
+
+#version-info {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.vh-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px clamp(20px, 4vw, 54px) 60px;
+}
+
+.vh-scroll:focus-visible { outline-offset: -3px; }
+
+#version-preview {
+  max-width: var(--editor-max-width);
+  min-height: 0;
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+#version-preview.vh-source,
+#version-preview pre {
+  font: 13px/1.75 "SF Mono", ui-monospace, Menlo, monospace;
+  white-space: pre-wrap;
+  tab-size: 2;
+}
+
+#version-preview pre {
+  margin-bottom: 14px;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--g-code-bg);
+}
+
+#version-preview .vh-tasks { list-style: none; }
+#version-preview .vh-image { color: var(--g-text-muted); }
+#version-preview :is(a, .math-block, .math-inline) { cursor: text; }
+#version-preview :is(.math-block, .math-inline):hover { background: none; border-color: transparent; }
+#version-preview :is(h1, h2, h3, h4, h5, h6)::before { display: none; }
+
+.vh-left footer {
+  min-height: 54px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--g-border-soft);
+}
+
+.vh-left footer span {
+  margin-right: auto;
+  color: var(--g-text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+#version-list {
+  overflow: auto;
+  padding: 14px 12px;
+  background: var(--g-chrome);
+  border-left: 1px solid var(--g-border-soft);
+}
+
+#version-list h3 {
+  margin: 18px 12px 6px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--g-text-muted);
+}
+
+.vh-entry {
+  position: relative;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  text-align: left;
+  padding: 10px 12px 10px 32px;
+  border: none;
+  border-radius: 12px;
+  font: inherit;
+  color: var(--g-text-sec);
+  background: transparent;
+  cursor: pointer;
+}
+
+.vh-entry::before {
+  content: "";
+  position: absolute;
+  top: 15px;
+  left: 13px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid var(--g-text-muted);
+}
+
+.vh-entry:hover { background: var(--g-chrome-hover); }
+.vh-entry[aria-pressed="true"] { background: var(--g-pill-active); color: var(--g-pill-active-text); }
+.vh-entry[aria-pressed="true"]::before { background: var(--g-accent); border-color: var(--g-accent); }
+
+.vh-entry strong {
+  line-height: 18px;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vh-entry small { font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.vh-entry span { font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.vh-note,
+.vh-error {
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--g-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.vh-error { color: var(--g-danger); }
+.vh-error:empty { display: none; }
+#version-error { padding-inline: 22px; }
+
+.vh-prompt {
+  width: 400px;
+  padding: 22px;
+}
+
+.vh-prompt h2 {
+  font-size: 16px;
+  font-weight: 650;
+  margin-bottom: 6px;
+}
+
+.vh-document {
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--g-text-sec);
+}
+
+.vh-prompt label {
+  display: block;
+  margin-top: 16px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.vh-prompt input,
+.vh-prompt textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--g-chrome);
+  border: 1px solid var(--g-border);
+  color: var(--g-text);
+  border-radius: 9px;
+  font: 400 13px/1.5 -apple-system, sans-serif;
+  user-select: text;
+  -webkit-user-select: text;
+  resize: vertical;
+}
+
+.vh-prompt p { margin-top: 14px; font-size: 12px; color: var(--g-text-muted); line-height: 1.6; }
+.vh-prompt .vh-error { padding: 10px 0 0; }
+.vh-actions { margin-top: 20px; justify-content: flex-end; }
+.vh-actions button:disabled { opacity: 0.55; cursor: wait; }
+
+@media (max-width: 800px) {
+  .vh-left footer, .vh-tools { gap: 6px; padding-inline: 12px; }
+  .vh-left .pill-btn { padding-inline: 10px; }
+}

@@ -17,6 +17,7 @@ export interface RemoteFileRef {
   hostAlias: string;
   remotePath: string;
   mtime: number;
+  revision?: string;
 }
 
 export interface SSHHostInfo {
@@ -42,10 +43,12 @@ export interface SSHDirEntry {
 }
 
 export interface NoteTab {
+  restorePending?: boolean;
   id: string;
   title: string;
   filePath: string | null;
   remote?: RemoteFileRef | null;
+  awaitingRemote?: boolean;
   content: string;
   savedContent: string;
   isDraft: boolean;
@@ -60,6 +63,8 @@ export interface OutlineItem {
 }
 
 export interface PersistedSession {
+  ssh?: import('./sshSettings').SSHSettings;
+  backup?: import('./versions').BackupSettings;
   windowId?: string;
   windowCount?: number;
   freshWindow?: boolean;
@@ -77,7 +82,10 @@ export interface PersistedSession {
   docxStripColors?: boolean;
   language?: AppLanguage;
   tabs?: Array<{
+    restorePending?: boolean;
     id: string;
+    awaitingRemote?: boolean;
+    scrollTop?: number;
     title: string;
     filePath: string | null;
     remote?: RemoteFileRef | null;
@@ -139,6 +147,9 @@ export interface UpdateCheckResult {
 
 export interface NativeCommand {
   type:
+    | 'showVersionHistory'
+    | 'quickBackup'
+    | 'prepareClose'
     | 'newTab'
     | 'closeTab'
     | 'save'

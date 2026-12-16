@@ -32,7 +32,14 @@ final class SSHManager {
 
     private let lock = NSLock()
     private let configStoreURL: URL
-    private let imageCacheDir: URL
+    private let images = NSCache<NSString, CachedImage>()
+    private let revisions = NSCache<NSString, CheckedRevision>()
+    private let connectionLock = NSLock()
+    private final class HostGate {
+        let lock = NSLock()
+        var manualDisconnect = false
+    }
+    private var hostGates: [String: HostGate] = [:]
     private let keychainService = "com.youngzhi.7note.ssh"
 
     private struct StoredMeta: Codable {
@@ -51,9 +58,8 @@ final class SSHManager {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.configStoreURL = dir.appendingPathComponent("ssh_hosts.json")
 
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        self.imageCacheDir = caches.appendingPathComponent("7note/remote_media", isDirectory: true)
-        try? FileManager.default.createDirectory(at: imageCacheDir, withIntermediateDirectories: true)
+        images.totalCostLimit = 50 * 1024 * 1024
+        revisions.countLimit = 1000
     }
 
     // MARK: - Host List & Persistence
@@ -320,6 +326,15 @@ final class SSHManager {
 
     // MARK: - ControlMaster Connection Pool
 
+    private func gate(for hostId: String) -> HostGate {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        if let existing = hostGates[hostId] { return existing }
+        let value = HostGate()
+        hostGates[hostId] = value
+        return value
+    }
+
     private func socketPath(for hostId: String) -> String {
         let digest = SHA256.hash(data: Data(hostId.utf8))
         let short = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -353,18 +368,26 @@ final class SSHManager {
         return res.exitCode == 0
     }
 
-    func connect(hostId: String, password: String? = nil, saveToKeychain: Bool = false) -> [String: Any] {
+    func connect(hostId: String, password: String? = nil, saveToKeychain: Bool = false,
+                 automatic: Bool = false) -> [String: Any] {
+        // A timer and a user-initiated connect from another window can overlap.
+        let state = gate(for: hostId)
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        if automatic && state.manualDisconnect {
+            return ["connected": false, "manualDisconnect": true]
+        }
+        state.manualDisconnect = false
         guard let host = findHost(id: hostId) else {
             return ["connected": false, "error": "未找到该 SSH 主机配置"]
         }
 
-        if isConnected(hostId: hostId) {
-            let home = resolveHome(hostId: hostId) ?? ""
+        if isConnected(hostId: hostId), let home = resolveHome(hostId: hostId) {
             return ["connected": true, "homeDir": home]
         }
 
         let sock = socketPath(for: hostId)
-        try? FileManager.default.removeItem(atPath: sock)
+        closeSocket(hostId)
 
         let effectivePassword = (password?.isEmpty == false) ? password : loadKeychainPassword(hostId: hostId)
         let (hostArgs, destination) = targetSpec(for: host)
@@ -407,10 +430,13 @@ final class SSHManager {
         }
 
         if res.exitCode == 0 {
+            guard let home = resolveHome(hostId: hostId) else {
+                closeSocket(hostId)
+                return ["connected": false, "error": "SSH 通道未响应"]
+            }
             if let pw = password, !pw.isEmpty, saveToKeychain {
                 saveKeychainPassword(hostId: hostId, password: pw)
             }
-            let home = resolveHome(hostId: hostId) ?? ""
             return ["connected": true, "homeDir": home]
         }
 
@@ -425,6 +451,14 @@ final class SSHManager {
     }
 
     func disconnect(hostId: String) {
+        let state = gate(for: hostId)
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        state.manualDisconnect = true
+        closeSocket(hostId)
+    }
+
+    private func closeSocket(_ hostId: String) {
         let sock = socketPath(for: hostId)
         guard FileManager.default.fileExists(atPath: sock) else { return }
         _ = runProcess(
@@ -447,6 +481,16 @@ final class SSHManager {
 
     // MARK: - Remote Shell Execution over Multiplexed Socket
 
+    /// A local ControlMaster may still exist after its network link has failed.
+    func health(hostId: String) -> [String: Bool] {
+        let state = gate(for: hostId)
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        if state.manualDisconnect { return ["connected": false, "manualDisconnect": true] }
+        let res = runRemoteCommand(hostId: hostId, remoteShell: "printf 7note-ok", timeout: 5)
+        return ["connected": res.exitCode == 0 && res.stdout.hasSuffix("7note-ok")]
+    }
+
     private func runRemoteCommand(
         hostId: String,
         remoteShell: String,
@@ -462,6 +506,7 @@ final class SSHManager {
             arguments: [
                 "-o", "ControlPath=\(sock)",
                 "-o", "ControlMaster=no",
+                "-o", "ProxyCommand=false",
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=8",
                 "placeholder",
@@ -474,6 +519,30 @@ final class SSHManager {
 
     private func shQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private struct RemoteError: LocalizedError {
+        let message: String
+        let disconnected: Bool
+        var errorDescription: String? { message }
+    }
+
+    // Only trusted, built-in scripts go on the command line. All document bytes
+    // and user-supplied paths travel as JSON via stdin.
+    func runRemoteJSON(hostId: String, script: String, payload: [String: Any],
+                       timeout: TimeInterval) throws -> [String: Any] {
+        let input = try JSONSerialization.data(withJSONObject: payload)
+        let res = runRemoteCommand(hostId: hostId, remoteShell: "python3 -I -B -X utf8 -c \(shQuote(script))",
+                                   stdinData: input, timeout: timeout)
+        guard res.exitCode == 0 else {
+            let message = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw RemoteError(message: message.isEmpty ? "远程执行失败（\(res.exitCode)）" : message,
+                              disconnected: res.exitCode == 255)
+        }
+        guard let result = try? JSONSerialization.jsonObject(with: res.stdoutData) as? [String: Any] else {
+            throw RemoteError(message: "无法解析服务器响应，请检查远程 Python 3 环境", disconnected: false)
+        }
+        return result
     }
 
     func resolveHome(hostId: String) -> String? {
@@ -558,75 +627,197 @@ final class SSHManager {
         ]
     }
 
+    // Use the exact bytes read to establish the editor's baseline. Second-level
+    // modification times are only for display and older clients.
+    private static let fileScript = #"""
+    import fcntl, hashlib, json, os, stat, sys, tempfile
+    request = json.load(sys.stdin.buffer)
+
+    def stamp(s):
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+    def digest(f):
+        h = hashlib.sha256()
+        for block in iter(lambda: f.read(256 * 1024), b''):
+            h.update(block)
+        return h.hexdigest()
+
+    def regular(s):
+        if not stat.S_ISREG(s.st_mode):
+            raise ValueError('路径不是普通文件')
+
+    def read(path, body=False, image=False):
+        try:
+            s = os.stat(path)
+            regular(s)
+            result = dict(mtime=int(s.st_mtime))
+            identity = '-'.join(map(str, stamp(s)))
+            if image:
+                result['revision'] = identity
+                return result
+            if request['op'] == 'check':
+                cached = request.get('known', {}).get(path)
+                if cached and cached[0] == identity:
+                    return dict(result, revision=cached[1])
+                result['identity'] = identity
+            with open(path, 'rb') as f:
+                if body:
+                    data = f.read()
+                    result.update(content=data.decode('utf-8'), revision=hashlib.sha256(data).hexdigest())
+                else:
+                    result['revision'] = digest(f)
+            if stamp(os.stat(path)) != stamp(s):
+                raise ValueError('读取期间文件已变化，请重试')
+            return result
+        except FileNotFoundError:
+            return dict(missing=True, mtime=-1, error='远程文件不存在或已移动')
+        except (ValueError, OSError) as exc:
+            return dict(error=str(exc))
+
+    def restore_permissions(src, dest, s):
+        old = os.fstat(dest)
+        if (s.st_uid, s.st_gid) != (old.st_uid, old.st_gid):
+            os.fchown(dest, s.st_uid, s.st_gid)
+        os.fchmod(dest, stat.S_IMODE(s.st_mode))
+        # POSIX ACLs live in extended attributes on Linux. Also remove an ACL
+        # inherited from the destination directory if the original had none.
+        if hasattr(os, 'listxattr'):
+            source = set(os.listxattr(src))
+            for name in set(os.listxattr(dest)) - source:
+                os.removexattr(dest, name)
+            for name in source:
+                data = os.getxattr(src, name)
+                if name not in os.listxattr(dest) or os.getxattr(dest, name) != data:
+                    os.setxattr(dest, name, data)
+        current = os.fstat(dest)
+        if (s.st_mode, s.st_uid, s.st_gid) != (current.st_mode, current.st_uid, current.st_gid):
+            raise ValueError('无法保留原文件的权限、所有者或所属组')
+
+    def write(path):
+        before = os.lstat(path)
+        if stat.S_ISLNK(before.st_mode):
+            raise ValueError('无法直接覆盖符号链接，请打开目标文件')
+        regular(before)
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+            fd = src.fileno()
+            regular(os.fstat(fd))
+            # Serialise simultaneous 7note writes, and check the path again
+            # after locking in case another client replaced this inode.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            s = os.fstat(fd)
+            if s.st_nlink != 1:
+                raise ValueError('文件有多个硬链接，已停止覆盖')
+            if not os.access(path, os.W_OK):
+                raise PermissionError('远程文件没有写权限')
+            current = digest(src)
+            revision = request.get('expectedRevision')
+            expected = request.get('expectedMtime')
+            if (revision is not None and current != revision) or (
+                revision is None and not request.get('force') and expected and int(s.st_mtime) != expected
+            ):
+                return dict(saved=False, conflict=True, revision=current, remoteMtime=int(s.st_mtime))
+            raw = request['content'].encode('utf-8')
+            new_revision = hashlib.sha256(raw).hexdigest()
+            out, tmp = tempfile.mkstemp(prefix='.7note-', dir=os.path.dirname(path))
+            try:
+                with os.fdopen(out, 'wb') as f:
+                    f.write(raw)
+                    f.flush()
+                    restore_permissions(fd, out, s)
+                    os.fsync(out)
+                    written = os.fstat(out)
+                if stamp(os.lstat(path)) != stamp(s):
+                    other = read(path)
+                    if 'error' in other:
+                        return dict(saved=False, **other)
+                    return dict(saved=False, conflict=True, revision=other['revision'], remoteMtime=other['mtime'])
+                os.replace(tmp, path)
+                tmp = None
+                final = os.lstat(path)
+                if (written.st_ino, written.st_uid, written.st_gid, written.st_mode) != (
+                    final.st_ino, final.st_uid, final.st_gid, final.st_mode
+                ):
+                    raise ValueError('替换后文件发生变化，请重新检查远程文件')
+                return dict(saved=True, revision=new_revision, mtime=int(written.st_mtime))
+            finally:
+                if tmp:
+                    os.unlink(tmp)
+
+    op = request['op']
+    if op == 'check':
+        result = dict(ok=True, files={p: read(p) for p in request['paths']},
+                      images={p: read(p, image=True) for p in request['images']})
+    elif op == 'write':
+        try:
+            result = write(request['path'])
+        except FileNotFoundError:
+            result = dict(saved=False, missing=True, error='远程文件不存在或已移动，已停止保存')
+        except (ValueError, OSError) as exc:
+            result = dict(saved=False, error=str(exc))
+    else:
+        result = read(request['path'], body=op == 'read')
+        result['ok'] = 'error' not in result
+    print(json.dumps(result, ensure_ascii=False))
+    """#
+
+    private func fileCommand(hostId: String, _ request: [String: Any]) -> [String: Any] {
+        do {
+            return try runRemoteJSON(hostId: hostId, script: Self.fileScript, payload: request, timeout: 15)
+        } catch {
+            return ["ok": false, "saved": false, "error": error.localizedDescription,
+                    "disconnected": (error as? RemoteError)?.disconnected ?? false]
+        }
+    }
+
+    private final class CheckedRevision {
+        let verified = ProcessInfo.processInfo.systemUptime
+        let pair: [String]
+        init(identity: String, revision: String) {
+            pair = [identity, revision]
+        }
+    }
+
+    // During normal polling hash changed files only. Re-check all bytes at
+    // least every 30s, and unconditionally on open, save and reload.
+    func checkFiles(hostId: String, paths: [String], images: [String]) -> [String: Any] {
+        func key(_ path: String) -> NSString { "\(hostId)\u{0}\(path)" as NSString }
+        let now = ProcessInfo.processInfo.systemUptime
+        var known: [String: [String]] = [:]
+        for path in paths {
+            if let cached = revisions.object(forKey: key(path)), now - cached.verified < 30 {
+                known[path] = cached.pair
+            }
+        }
+        let result = fileCommand(hostId: hostId, ["op": "check", "paths": paths, "images": images, "known": known])
+        if let files = result["files"] as? [String: [String: Any]] {
+            for (path, file) in files {
+                if let identity = file["identity"] as? String, let revision = file["revision"] as? String {
+                    revisions.setObject(CheckedRevision(identity: identity, revision: revision), forKey: key(path))
+                } else if file["error"] != nil {
+                    revisions.removeObject(forKey: key(path))
+                }
+            }
+        }
+        return result
+    }
+
     func readRemoteFile(hostId: String, remotePath: String) -> [String: Any] {
-        let q = shQuote(remotePath)
-        let marker = "__7NOTE_CONTENT_START__"
-        let cmd = """
-        p=\(q)
-        if [ ! -f "$p" ]; then echo "__ERR__NOT_FOUND"; exit 1; fi
-        mt=$(stat -c %Y -- "$p" 2>/dev/null || stat -f %m -- "$p" 2>/dev/null || echo 0)
-        printf '%s\\n%s\\n' "$mt" "\(marker)"
-        cat -- "$p"
-        """
-        let res = runRemoteCommand(hostId: hostId, remoteShell: cmd, timeout: 12)
-        guard res.exitCode == 0 else {
-            return ["ok": false, "error": res.stderr.isEmpty ? "无法读取远程文件" : res.stderr]
-        }
-
-        let markerSeq = "\n\(marker)\n"
-        guard let range = res.stdout.range(of: markerSeq) else {
-            return ["ok": false, "error": "远程响应格式异常"]
-        }
-        let mtimeStr = String(res.stdout[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let content = String(res.stdout[range.upperBound...])
-        let mtime = Int(mtimeStr) ?? 0
-        let title = URL(fileURLWithPath: remotePath).lastPathComponent
-
-        return [
-            "ok": true,
-            "content": content,
-            "mtime": mtime,
-            "title": title,
-            "remotePath": remotePath,
-        ]
+        var result = fileCommand(hostId: hostId, ["op": "read", "path": remotePath])
+        result["title"] = URL(fileURLWithPath: remotePath).lastPathComponent
+        result["remotePath"] = remotePath
+        return result
     }
 
     func statRemoteFile(hostId: String, remotePath: String) -> [String: Any] {
-        let q = shQuote(remotePath)
-        let cmd = "p=\(q); if [ ! -f \"$p\" ]; then echo -1; else (stat -c %Y -- \"$p\" 2>/dev/null || stat -f %m -- \"$p\" 2>/dev/null || echo 0); fi"
-        let res = runRemoteCommand(hostId: hostId, remoteShell: cmd, timeout: 6)
-        guard res.exitCode == 0 else {
-            return ["ok": false, "disconnected": true]
-        }
-        let mt = Int(res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
-        return ["ok": mt >= 0, "mtime": mt]
+        fileCommand(hostId: hostId, ["op": "stat", "path": remotePath])
     }
 
-    /// Writes UTF-8 Markdown atomically to remotePath; checks mtime first unless force == true.
-    func writeRemoteFile(hostId: String, remotePath: String, content: String, expectedMtime: Int?, force: Bool) -> [String: Any] {
-        if !force, let expected = expectedMtime, expected > 0 {
-            let st = statRemoteFile(hostId: hostId, remotePath: remotePath)
-            if let cur = st["mtime"] as? Int, cur > 0, cur != expected {
-                return [
-                    "saved": false,
-                    "conflict": true,
-                    "remoteMtime": cur,
-                ]
-            }
-        }
-
-        let q = shQuote(remotePath)
-        let cmd = """
-        p=\(q)
-        tmp="${p}.7note.tmp.$$"
-        cat > "$tmp" && mv -f "$tmp" "$p" && (stat -c %Y -- "$p" 2>/dev/null || stat -f %m -- "$p" 2>/dev/null || echo 0)
-        """
-        let res = runRemoteCommand(hostId: hostId, remoteShell: cmd, stdinData: Data(content.utf8), timeout: 15)
-        guard res.exitCode == 0 else {
-            return ["saved": false, "error": res.stderr.isEmpty ? "远程写入失败" : res.stderr]
-        }
-        let newMtime = Int(res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        return ["saved": true, "mtime": newMtime]
+    func writeRemoteFile(hostId: String, remotePath: String, content: String,
+                         expectedMtime: Int?, force: Bool, expectedRevision: String? = nil) -> [String: Any] {
+        var payload: [String: Any] = ["op": "write", "path": remotePath, "content": content, "force": force]
+        payload["expectedMtime"] = expectedMtime
+        payload["expectedRevision"] = expectedRevision
+        return fileCommand(hostId: hostId, payload)
     }
 
     func createRemoteFile(hostId: String, dirPath: String, fileName: String) -> [String: Any] {
@@ -649,51 +840,56 @@ final class SSHManager {
         return ["ok": true, "remotePath": fullPath, "title": cleanName, "mtime": mtime]
     }
 
-    // MARK: - Remote Image Fetch & Cache (for remoteimg://, PDF, and DOCX)
+    // MARK: - Remote images
+
+    private final class CachedImage {
+        let revision: String
+        let data: Data
+        init(revision: String, data: Data) {
+            self.revision = revision
+            self.data = data
+        }
+    }
+
+    // A cache hit transfers just the revision line. Revalidate even on export
+    // and on reopen when no editor watcher has been running.
+    private static let imageScript = #"""
+    import json, os, shutil, stat, sys
+    p = json.load(sys.stdin.buffer)
+    def stamp(s):
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    with os.fdopen(os.open(p['path'], os.O_RDONLY | os.O_NONBLOCK), 'rb') as f:
+        s = os.fstat(f.fileno())
+        if not stat.S_ISREG(s.st_mode) or not s.st_size:
+            sys.exit(1)
+        revision = '-'.join(map(str, stamp(s)))
+        sys.stdout.buffer.write((revision + '\n').encode('ascii'))
+        if p.get('cached') != revision:
+            shutil.copyfileobj(f, sys.stdout.buffer)
+        if stamp(os.stat(p['path'])) != stamp(s):
+            sys.exit(1)
+    """#
 
     func fetchRemoteImageData(hostId: String, remotePath: String) -> (data: Data, ext: String)? {
         let ext = URL(fileURLWithPath: remotePath).pathExtension.lowercased()
-        let allowedExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"]
-        guard allowedExts.contains(ext) else { return nil }
+        guard ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].contains(ext) else { return nil }
 
-        let key = SHA256.hash(data: Data("\(hostId):\(remotePath)".utf8)).map { String(format: "%02x", $0) }.joined()
-        let cacheURL = imageCacheDir.appendingPathComponent("\(key).\(ext)")
-        if let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheURL.path)
-            return (cached, ext)
+        let key = "\(hostId)\u{0}\(remotePath)" as NSString
+        let cached = images.object(forKey: key)
+        let payload = ["path": remotePath, "cached": cached?.revision ?? ""]
+        guard let input = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        let res = runRemoteCommand(hostId: hostId, remoteShell: "python3 -I -B -X utf8 -c \(shQuote(Self.imageScript))",
+                                   stdinData: input, timeout: 12)
+        guard res.exitCode == 0, let split = res.stdoutData.firstIndex(of: 10),
+              let revision = String(data: res.stdoutData[..<split], encoding: .ascii), !revision.isEmpty else {
+            images.removeObject(forKey: key)
+            return nil
         }
-
-        let q = shQuote(remotePath)
-        let res = runRemoteCommand(hostId: hostId, remoteShell: "cat -- \(q)", timeout: 12)
-        guard res.exitCode == 0, !res.stdoutData.isEmpty else { return nil }
-        try? res.stdoutData.write(to: cacheURL, options: .atomic)
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.trimImageCacheIfNeeded(maxBytes: 50 * 1024 * 1024)
-        }
-        return (res.stdoutData, ext)
-    }
-
-    private func trimImageCacheIfNeeded(maxBytes: Int) {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
-        guard let urls = try? fm.contentsOfDirectory(at: imageCacheDir, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else {
-            return
-        }
-        var items: [(url: URL, size: Int, date: Date)] = []
-        var total = 0
-        for u in urls {
-            guard let rv = try? u.resourceValues(forKeys: Set(keys)),
-                  let sz = rv.fileSize else { continue }
-            total += sz
-            items.append((u, sz, rv.contentModificationDate ?? .distantPast))
-        }
-        guard total > maxBytes else { return }
-        items.sort { $0.date < $1.date }
-        for item in items {
-            if total <= maxBytes { break }
-            try? fm.removeItem(at: item.url)
-            total -= item.size
-        }
+        if let cached, cached.revision == revision { return (cached.data, ext) }
+        let data = Data(res.stdoutData[(split + 1)...])
+        guard !data.isEmpty else { return nil }
+        images.setObject(CachedImage(revision: revision, data: data), forKey: key, cost: data.count)
+        return (data, ext)
     }
 
     // MARK: - Subprocess Helper
@@ -743,7 +939,11 @@ final class SSHManager {
 
         if let data = stdinData, let p = inPipe {
             DispatchQueue.global(qos: .userInitiated).async {
-                p.fileHandleForWriting.write(data)
+                // A broken channel can close stdin while a large document is
+                // still being written. Report the process error instead of
+                // terminating the editor on a broken pipe.
+                _ = fcntl(p.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? p.fileHandleForWriting.write(contentsOf: data)
                 try? p.fileHandleForWriting.close()
             }
         }
@@ -762,8 +962,8 @@ final class SSHManager {
 
         let waitRes = group.wait(timeout: .now() + timeout)
         if waitRes == .timedOut {
-            proc.terminate()
-            return ProcessResult(exitCode: 124, stdoutData: outData, stderr: "SSH 操作超时")
+            if proc.isRunning { proc.terminate() }
+            return ProcessResult(exitCode: 124, stdoutData: Data(), stderr: "SSH 操作超时")
         }
         proc.waitUntilExit()
         let errStr = String(data: errData, encoding: .utf8) ?? ""
@@ -771,8 +971,11 @@ final class SSHManager {
     }
 }
 
-/// Serves remote SSH images over `remoteimg://file?host=<id>&path=<encodedPath>` with local disk caching.
+/// Serves remote SSH images over `remoteimg://file?host=<id>&path=<encodedPath>` without persisting response bodies.
 final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
+    // WebKit can cancel a task when the tab changes or an image version updates.
+    // Both delegate callbacks and all response callbacks are on the main thread.
+    private var pending = Set<ObjectIdentifier>()
     private static let mimeMap: [String: String] = [
         "png": "image/png",
         "jpg": "image/jpeg",
@@ -793,27 +996,28 @@ final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        let id = ObjectIdentifier(urlSchemeTask)
+        pending.insert(id)
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let fetched = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: path),
-                  let mime = Self.mimeMap[fetched.ext] else {
-                DispatchQueue.main.async {
-                    urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
-                }
-                return
-            }
-            let resp = URLResponse(
-                url: reqURL,
-                mimeType: mime,
-                expectedContentLength: fetched.data.count,
-                textEncodingName: nil
-            )
+            let result = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: path)
             DispatchQueue.main.async {
+                guard self.pending.contains(id) else { return }
+                defer { self.pending.remove(id) }
+                guard let fetched = result, let mime = Self.mimeMap[fetched.ext],
+                      let resp = HTTPURLResponse(url: reqURL, statusCode: 200, httpVersion: nil, headerFields: [
+                        "Content-Type": mime, "Content-Length": String(fetched.data.count), "Cache-Control": "no-store"
+                      ]) else {
+                    urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+                    return
+                }
                 urlSchemeTask.didReceive(resp)
-                urlSchemeTask.didReceive(fetched.data)
-                urlSchemeTask.didFinish()
+                if self.pending.contains(id) { urlSchemeTask.didReceive(fetched.data) }
+                if self.pending.contains(id) { urlSchemeTask.didFinish() }
             }
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        pending.remove(ObjectIdentifier(urlSchemeTask))
+    }
 }

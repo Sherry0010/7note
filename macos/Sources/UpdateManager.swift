@@ -18,7 +18,7 @@ struct ReleaseUpdateInfo {
 final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     static let shared = UpdateManager()
 
-    static let githubRepo = "Z7777777ZZ/7note"
+    static let githubRepo = "Sherry0010/7note"
     static let githubLatestFeedURL = "https://github.com/\(githubRepo)/releases/latest/download/latest.json"
     static let githubLatestWebURL = "https://github.com/\(githubRepo)/releases/latest"
     static let githubReleasesPage = "https://github.com/\(githubRepo)/releases"
@@ -38,7 +38,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }()
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
     }
 
     // MARK: - SemVer Comparison
@@ -114,7 +114,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             let pubDate = (json["pubDate"] as? String) ?? ""
             let htmlURL = (json["htmlUrl"] as? String) ?? Self.githubReleasesPage
             let sha256 = json["sha256"] as? String
-            let assetName = URL(string: downloadURL)?.lastPathComponent ?? "7note-v\(version)-universal.zip"
+            let assetName = URL(string: downloadURL)?.lastPathComponent ?? "7note-v\(version)-arm64.zip"
             let hasUpdate = self.isVersion(version, newerThan: self.currentVersion)
             completion([
                 "ok": true,
@@ -171,7 +171,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             }
 
             let latestVersion = tagName.replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
-            let assetName = "7note-v\(latestVersion)-universal.zip"
+            let assetName = "7note-v\(latestVersion)-arm64.zip"
             let downloadURL = "https://github.com/\(Self.githubRepo)/releases/download/\(tagName)/\(assetName)"
             let htmlURL = "https://github.com/\(Self.githubRepo)/releases/tag/\(tagName)"
             let hasUpdate = self.isVersion(latestVersion, newerThan: self.currentVersion)
@@ -355,6 +355,8 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
           i=$((i + 1))
         done
 
+        # A backup may still be pending, or the user may have cancelled quitting.
+        if kill -0 "$PID" 2>/dev/null; then exit 1; fi
         xattr -dr com.apple.quarantine "$NEWAPP" 2>/dev/null || true
         mv "$TARGET" "$BACKUP" 2>/dev/null || exit 1
         if mv "$NEWAPP" "$TARGET" 2>/dev/null; then

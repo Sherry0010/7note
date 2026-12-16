@@ -10,7 +10,7 @@ CONTENTS="$APP_BUNDLE/Contents"
 echo "==> [1/4] Building web editor bundle..."
 cd "$ROOT/web"
 if [ ! -d "node_modules" ]; then
-  npm install --no-audit --no-fund
+  npm ci --no-audit --no-fund
 fi
 npm run build
 
@@ -28,7 +28,7 @@ echo "==> [3/4] Compiling Swift macOS shell..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/web"
 
-swiftc -O \
+swiftc -O -file-prefix-map "$ROOT=." -target "${BUILD_ARCH:-$(uname -m)}-apple-macos13.0" \
   -framework Cocoa \
   -framework WebKit \
   -framework UniformTypeIdentifiers \
@@ -38,15 +38,12 @@ swiftc -O \
 echo "==> [4/4] Assembling & ad-hoc signing $APP_NAME.app..."
 cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"
 cp "$ICON_FILE" "$CONTENTS/Resources/AppIcon.icns"
+cp "$ROOT/LICENSE" "$CONTENTS/Resources/LICENSE"
 cp -R "$ROOT/web/dist/." "$CONTENTS/Resources/web/"
 
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-if [ -d "/Applications/$APP_NAME.app" ]; then
-  rm -rf "/Applications/$APP_NAME.app"
-  cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
-  echo "Synced to: /Applications/$APP_NAME.app"
-fi
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo ""
 echo "Built successfully: $APP_BUNDLE"

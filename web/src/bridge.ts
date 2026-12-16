@@ -1,4 +1,12 @@
+import { version as appVersion } from '../package.json';
 import type { AppSettingsInfo, DocxExportOptions, NativeCommand, PersistedSession, SSHDirEntry, SSHHostInfo, UpdateCheckResult } from './types';
+
+export interface RemoteStatus {
+  revision?: string;
+  mtime?: number;
+  missing?: boolean;
+  error?: string;
+}
 
 interface WebKitBridge {
   messageHandlers?: {
@@ -51,6 +59,15 @@ function invoke<T = unknown>(action: string, payload?: unknown): Promise<T> {
 const LOCAL_STORAGE_KEY = '7note_session_v1';
 
 export const nativeBridge = {
+  versions<T>(request: Record<string, unknown>): Promise<T> {
+    if (!isNativeApp()) return Promise.reject(new Error('版本历史仅在 macOS 客户端可用'));
+    return invoke<T>('versions', request);
+  },
+
+  closePrepared(token: string, success: boolean): void {
+    void invoke('closePrepared', { token, success });
+  },
+
   async loadSession(): Promise<PersistedSession | null> {
     if (isNativeApp()) {
       const res = await invoke<PersistedSession | null>('loadSession');
@@ -64,15 +81,15 @@ export const nativeBridge = {
     }
   },
 
-  async saveSession(session: PersistedSession): Promise<void> {
+  async saveSession(session: PersistedSession): Promise<boolean> {
     if (isNativeApp()) {
-      await invoke('saveSession', session);
-      return;
+      return await invoke<boolean>('saveSession', session);
     }
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(session));
+      return true;
     } catch {
-      // Ignore quota errors in browser fallback
+      return false;
     }
   },
 
@@ -107,9 +124,9 @@ export const nativeBridge = {
     };
   },
 
-  async confirmCloseUnsaved(title: string): Promise<'save' | 'discard' | 'cancel'> {
+  async confirmCloseUnsaved(title: string, backup: boolean): Promise<'save' | 'discard' | 'cancel'> {
     if (isNativeApp()) {
-      const res = await invoke<'save' | 'discard' | 'cancel'>('confirmCloseUnsaved', { title });
+      const res = await invoke<'save' | 'discard' | 'cancel'>('confirmCloseUnsaved', { title, backup });
       return res ?? 'cancel';
     }
     return window.confirm(`「${title}」有未保存的修改，确定放弃修改并关闭吗？`) ? 'discard' : 'cancel';
@@ -192,11 +209,13 @@ export const nativeBridge = {
       docxDir: '~/Desktop/Master/Project/7note/word',
       isDefaultMarkdownApp: true,
       defaultAppName: '7note',
-      appVersion: '1.0.2',
+      appVersion,
     };
   },
 
   detachTab(tab: {
+    restorePending?: boolean;
+    awaitingRemote?: boolean;
     id: string;
     title: string;
     filePath: string | null;
@@ -292,10 +311,11 @@ export const nativeBridge = {
     hostId: string;
     password?: string;
     saveToKeychain?: boolean;
-  }): Promise<{ connected: boolean; homeDir?: string; needsPassword?: boolean; error?: string }> {
+    automatic?: boolean;
+  }): Promise<{ connected: boolean; homeDir?: string; manualDisconnect?: boolean; needsPassword?: boolean; error?: string }> {
     if (!isNativeApp()) return { connected: false, error: '仅支持 macOS 原生客户端' };
     return (
-      (await invoke<{ connected: boolean; homeDir?: string; needsPassword?: boolean; error?: string }>('sshConnect', params)) ?? {
+      (await invoke<{ connected: boolean; homeDir?: string; manualDisconnect?: boolean; needsPassword?: boolean; error?: string }>('sshConnect', params)) ?? {
         connected: false,
       }
     );
@@ -316,10 +336,21 @@ export const nativeBridge = {
     );
   },
 
-  async sshReadFile(hostId: string, path: string): Promise<{ ok: boolean; content?: string; mtime?: number; title?: string; remotePath?: string; error?: string }> {
+  sshHealth(hostId: string) {
+    return invoke<{ connected: boolean; manualDisconnect?: boolean }>('sshHealth', { hostId });
+  },
+
+  sshCheckFiles(hostId: string, paths: string[], images: string[]) {
+    return invoke<{
+      ok: boolean; disconnected?: boolean; error?: string;
+      files: Record<string, RemoteStatus>; images: Record<string, RemoteStatus>;
+    }>('sshCheckFiles', { hostId, paths, images });
+  },
+
+  async sshReadFile(hostId: string, path: string): Promise<{ ok: boolean; content?: string; revision?: string; mtime?: number; title?: string; remotePath?: string; error?: string }> {
     if (!isNativeApp()) return { ok: false };
     return (
-      (await invoke<{ ok: boolean; content?: string; mtime?: number; title?: string; remotePath?: string; error?: string }>('sshReadFile', {
+      (await invoke<{ ok: boolean; content?: string; revision?: string; mtime?: number; title?: string; remotePath?: string; error?: string }>('sshReadFile', {
         hostId,
         path,
       })) ?? { ok: false }
@@ -336,11 +367,12 @@ export const nativeBridge = {
     path: string;
     content: string;
     expectedMtime?: number;
+    expectedRevision?: string;
     force?: boolean;
-  }): Promise<{ saved: boolean; mtime?: number; conflict?: boolean; remoteMtime?: number; error?: string }> {
+  }): Promise<{ saved: boolean; mtime?: number; revision?: string; missing?: boolean; conflict?: boolean; remoteMtime?: number; error?: string }> {
     if (!isNativeApp()) return { saved: false };
     return (
-      (await invoke<{ saved: boolean; mtime?: number; conflict?: boolean; remoteMtime?: number; error?: string }>('sshWriteFile', params)) ?? {
+      (await invoke<{ saved: boolean; mtime?: number; revision?: string; missing?: boolean; conflict?: boolean; remoteMtime?: number; error?: string }>('sshWriteFile', params)) ?? {
         saved: false,
       }
     );
@@ -357,9 +389,9 @@ export const nativeBridge = {
     );
   },
 
-  async checkUpdates(): Promise<UpdateCheckResult> {
-    if (!isNativeApp()) return { ok: true, hasUpdate: false, currentVersion: '1.0.2', latestVersion: '1.0.2' };
-    return (await invoke<UpdateCheckResult>('checkUpdates')) ?? { ok: false, error: 'Network error' };
+  async checkUpdates(automatic = false): Promise<UpdateCheckResult> {
+    if (!isNativeApp()) return { ok: true, hasUpdate: false, currentVersion: appVersion, latestVersion: appVersion };
+    return (await invoke<UpdateCheckResult>('checkUpdates', { automatic })) ?? { ok: false, error: 'Network error' };
   },
 
   async installUpdate(params: {

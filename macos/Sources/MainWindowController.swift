@@ -50,6 +50,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private let webView: DroppableWebView
     private var isWebReady = false
+    private var isClosing = false
+    private var pendingClose: ((Bool) -> Void)?
     private var pendingURLs: [URL] = []
 
     init(
@@ -89,6 +91,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         win.toolbarStyle = .unifiedCompact
 
         let config = WKWebViewConfiguration()
+        // SSH resources are memory-only. No persistent WebKit cache.
+        config.websiteDataStore = .nonPersistent()
         config.userContentController.add(bridge, name: "sevenNote")
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
@@ -159,11 +163,61 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        guard isWebReady, !isClosing else { return }
         bridge.sendCommand(type: "flushSession")
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !isClosing else { return false }
+        guard isWebReady else { return true }
+        prepareForClose { [weak self] flushed in
+            guard let self else { return }
+            if flushed || Self.confirmCloseWithoutBackup(quitting: false) {
+                self.window?.close()
+            } else {
+                self.cancelClose()
+            }
+        }
+        return false
+    }
+
+    // Quit can take over an in-flight window close. Only the latest completion
+    // may decide whether to close, and we never request the same flush twice.
+    func prepareForClose(_ completion: @escaping (Bool) -> Void) {
+        isClosing = true
+        guard isWebReady else {
+            completion(true)
+            return
+        }
+        let alreadyWaiting = pendingClose != nil
+        pendingClose = completion
+        guard !alreadyWaiting else { return }
+        bridge.requestCloseFlush { [weak self] success in
+            guard let self else { return }
+            let finish = self.pendingClose
+            self.pendingClose = nil
+            finish?(success)
+        }
+    }
+
+    func cancelClose() {
+        isClosing = false
+    }
+
+    static func confirmCloseWithoutBackup(quitting: Bool) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "未能确认最新修改已备份"
+        alert.informativeText = "SSH 正文不会保存在这台 Mac 的会话中。继续操作可能丢失尚未保存的内容。你可以取消，手动保存文档后重试。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: quitting ? "仍然退出" : "仍然关闭")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func windowWillClose(_ notification: Notification) {
-        bridge.sendCommand(type: "flushSession")
+        isClosing = true
+        // Don't let a delayed beforeunload save recreate a removed window.
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "sevenNote")
         onWindowClosed?(self)
     }
 
