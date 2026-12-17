@@ -1,5 +1,5 @@
 // After building web/dist, run from the project root on macOS:
-// swiftc -target "$(uname -m)-apple-macos13.0" macos/Sources/[A-Z]*.swift web/tests/VersionRunner.swift -o build/version-runner
+// swiftc -target "$(uname -m)-apple-macos13.0" macos/Sources/[[:upper:]]*.swift web/tests/VersionRunner.swift -o build/version-runner
 // ./build/version-runner
 import AppKit
 import WebKit

@@ -1,6 +1,6 @@
 // After building web/dist, run from the project root on macOS:
 // mkdir -p build
-// swiftc -target "$(uname -m)-apple-macos13.0" macos/Sources/[A-Z]*.swift web/tests/HistoryRunner.swift -o build/history-runner
+// swiftc -target "$(uname -m)-apple-macos13.0" macos/Sources/[[:upper:]]*.swift web/tests/HistoryRunner.swift -o build/history-runner
 // ./build/history-runner
 import AppKit
 import WebKit

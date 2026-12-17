@@ -1,5 +1,5 @@
 // Run from the project root after building web/dist.
-// swiftc -target "$(uname -m)-apple-macos13.0" macos/Sources/[A-Z]*.swift web/tests/WindowCloseRunner.swift -o build/window-close-runner
+// swiftc -target "$(uname -m)-apple-macos13.0" macos/Sources/[[:upper:]]*.swift web/tests/WindowCloseRunner.swift -o build/window-close-runner
 // ./build/window-close-runner
 import AppKit
 import WebKit

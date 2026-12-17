@@ -1,4 +1,4 @@
-// Build after web/dist with swiftc macos/Sources/[A-Z]*.swift web/tests/SafetyRunner.swift -o build/safety
+// Build after web/dist with swiftc macos/Sources/[[:upper:]]*.swift web/tests/SafetyRunner.swift -o build/safety
 // Run from the project root. The file bridge and WebKit are real. SSH and save panels are fixtures.
 import AppKit
 import WebKit

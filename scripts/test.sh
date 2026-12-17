@@ -26,7 +26,7 @@ run_suite VersionStoreTests macos/Sources/{SessionStore,VersionStore}.swift
 run_suite RemoteVersionStoreTests macos/Sources/{SessionStore,VersionStore,RemoteVersionStore,SSHManager}.swift
 run_suite SSHIdentityTests macos/Sources/{SSHManager,RemoteVersionStore}.swift
 for suite in ExportDestinationTests DocxExporterTests PdfExporterTests HistoryRunner VersionRunner WindowCloseRunner SafetyRunner; do
-  run_suite "$suite" macos/Sources/[A-Z]*.swift
+  run_suite "$suite" macos/Sources/[[:upper:]]*.swift
 done
 "$work/SafetyRunner" --ssh
 "$work/SafetyRunner" --policy
