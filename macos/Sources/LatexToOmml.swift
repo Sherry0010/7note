@@ -7,7 +7,7 @@ enum LatexToOmml {
         let trimmed = rawLatex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         var parser = Parser(trimmed)
-        let inner = parser.parseSequence(stopAt: nil)
+        let inner = parser.parseSequence()
         let oMath = "<m:oMath>\(inner)</m:oMath>"
         if displayMode {
             return "<m:oMathPara>\(oMath)</m:oMathPara>"
@@ -29,18 +29,6 @@ enum LatexToOmml {
             }
         }
         return out
-    }
-
-    private static func mathRun(_ text: String, style: String? = nil) -> String {
-        guard !text.isEmpty else { return "" }
-        let mPr: String
-        if let s = style {
-            mPr = "<m:rPr><m:sty m:val=\"\(s)\"/></m:rPr>"
-        } else {
-            mPr = ""
-        }
-        let rPr = "<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\" w:eastAsia=\"宋体\" w:cs=\"Cambria Math\"/></w:rPr>"
-        return "<m:r>\(mPr)\(rPr)<m:t xml:space=\"preserve\">\(escapeXML(text))</m:t></m:r>"
     }
 
     private static let symbolMap: [String: String] = [
@@ -69,16 +57,17 @@ enum LatexToOmml {
         "dots": "…", "ldots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱",
         "to": "→", "rightarrow": "→", "leftarrow": "←", "leftrightarrow": "↔",
         "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔", "iff": "⇔", "implies": "⇒",
-        "mapsto": "↦", "uparrow": "↑", "downarrow": "↓",
-        // Braces & spaces
+        "mapsto": "↦", "uparrow": "↑", "downarrow": "↓", "updownarrow": "↕",
+        "Uparrow": "⇑", "Downarrow": "⇓", "Updownarrow": "⇕",
+        "uarr": "↑", "darr": "↓", "uArr": "⇑", "dArr": "⇓", "Uarr": "⇑", "Darr": "⇓",
+        // Delimiters, braces and spaces
+        "lparen": "(", "rparen": ")", "lgroup": "⟮", "rgroup": "⟯", "lmoustache": "⎰", "rmoustache": "⎱",
+        "lt": "<", "gt": ">", "lang": "⟨", "rang": "⟩",
+        "langle": "⟨", "rangle": "⟩", "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
+        "lvert": "|", "rvert": "|", "vert": "|", "lVert": "‖", "rVert": "‖", "Vert": "‖",
+        "lbrace": "{", "rbrace": "}", "lbrack": "[", "rbrack": "]", "backslash": "\\",
         "{": "{", "}": "}", "|": "‖", "%": "%", "&": "&", "#": "#", "_": "_", "$": "$",
         ",": " ", ";": " ", ":": " ", "!": "", "quad": "  ", "qquad": "    ",
-    ]
-
-    private static let operatorWords: Set<String> = [
-        "log", "ln", "exp", "sin", "cos", "tan", "cot", "sec", "csc",
-        "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
-        "max", "min", "sup", "inf", "arg", "argmin", "argmax", "lim", "det", "dim", "ker", "Pr", "gcd", "mod",
     ]
 
     private static let naryMap: [String: String] = [
@@ -108,10 +97,25 @@ enum LatexToOmml {
 
     private struct Parser {
         let chars: [Character]
+        let bold: Bool
+        let font: String?
         var idx = 0
 
-        init(_ s: String) {
+        init(_ s: String, bold: Bool = false, font: String? = nil) {
             self.chars = Array(s)
+            self.bold = bold
+            self.font = font
+        }
+
+        private func mathRun(_ text: String, style: String = "p") -> String {
+            guard !text.isEmpty else { return "" }
+            let face: String
+            if bold || font == "mathbf" { face = "b" }
+            else if font == "mathit" { face = "i" }
+            else { face = font == nil ? style : "p" }
+            let mPr = "<m:rPr><m:sty m:val=\"\(face)\"/></m:rPr>"
+            let rPr = "<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\" w:eastAsia=\"宋体\" w:cs=\"Cambria Math\"/></w:rPr>"
+            return "<m:r>\(mPr)\(rPr)<m:t xml:space=\"preserve\">\(escapeXML(text))</m:t></m:r>"
         }
 
         var isAtEnd: Bool { idx >= chars.count }
@@ -181,58 +185,22 @@ enum LatexToOmml {
             return out
         }
 
-        mutating func parseArgOmml() -> String {
-            skipSpaces()
-            guard !isAtEnd else { return "" }
-            if peek() == "{" {
-                let group = readBalancedGroup()
-                var sub = Parser(group)
-                return sub.parseSequence(stopAt: nil)
-            }
-            return parseAtom()
-        }
-
-        mutating func parseSequence(stopAt: String?) -> String {
+        mutating func parseSequence(untilRight: Bool = false) -> String {
             var out = ""
             while !isAtEnd {
                 skipSpaces()
                 if isAtEnd { break }
 
-                if let stop = stopAt, matchesLiteral(stop) {
-                    idx += stop.count
-                    break
+                // Match the full command so \rightarrow stays inside the delimiters.
+                if untilRight, peek() == "\\" {
+                    let saved = idx
+                    if readCommandName() == "right" { break }
+                    idx = saved
                 }
 
-                // Check for \right delimiter closing \left
-                if stopAt == "\\right", peek() == "\\", matchesCommand("right") {
-                    _ = readCommandName()
-                    break
-                }
-
-                let base = parseAtomWithScripts()
-                out.append(base)
+                out.append(parseAtomWithScripts())
             }
             return out
-        }
-
-        private func matchesLiteral(_ lit: String) -> Bool {
-            let arr = Array(lit)
-            guard idx + arr.count <= chars.count else { return false }
-            for i in 0..<arr.count {
-                if chars[idx + i] != arr[i] { return false }
-            }
-            return true
-        }
-
-        private func matchesCommand(_ name: String) -> Bool {
-            let arr = Array("\\" + name)
-            guard idx + arr.count <= chars.count else { return false }
-            for i in 0..<arr.count {
-                if chars[idx + i] != arr[i] { return false }
-            }
-            let after = idx + arr.count
-            if after < chars.count && chars[after].isLetter { return false }
-            return true
         }
 
         mutating func parseAtomWithScripts() -> String {
@@ -250,10 +218,10 @@ enum LatexToOmml {
                         skipSpaces()
                         if peek() == "_" {
                             idx += 1
-                            subXml = parseArgOmml()
+                            subXml = parseAtom(asArgument: true)
                         } else if peek() == "^" {
                             idx += 1
-                            supXml = parseArgOmml()
+                            supXml = parseAtom(asArgument: true)
                         } else {
                             break
                         }
@@ -275,10 +243,10 @@ enum LatexToOmml {
                 skipSpaces()
                 if peek() == "_" && subXml == nil {
                     idx += 1
-                    subXml = parseArgOmml()
+                    subXml = parseAtom(asArgument: true)
                 } else if peek() == "^" && supXml == nil {
                     idx += 1
-                    supXml = parseArgOmml()
+                    supXml = parseAtom(asArgument: true)
                 } else {
                     break
                 }
@@ -294,37 +262,41 @@ enum LatexToOmml {
             return base
         }
 
-        mutating func readDelimiterChar() -> String {
+        mutating func readDelimiterChar() -> String? {
             skipSpaces()
-            guard let c = peek() else { return "" }
-            if c == "." {
-                idx += 1
-                return ""
-            }
+            guard let c = peek() else { return nil }
+            let glyph: String
             if c == "\\" {
-                let cmd = readCommandName()
-                return LatexToOmml.symbolMap[cmd] ?? cmd
+                guard let mapped = LatexToOmml.symbolMap[readCommandName()], mapped.count == 1 else { return nil }
+                glyph = mapped
+            } else {
+                idx += 1
+                glyph = String(c)
             }
-            idx += 1
-            return String(c)
+            switch glyph {
+            case ".": return ""
+            case "<": return "⟨"
+            case ">": return "⟩"
+            default: return glyph
+            }
         }
 
-        mutating func parseAtom() -> String {
+        mutating func parseAtom(asArgument: Bool = false) -> String {
             skipSpaces()
             guard let c = peek() else { return "" }
 
             if c == "{" {
                 let group = readBalancedGroup()
-                var sub = Parser(group)
-                return sub.parseSequence(stopAt: nil)
+                var sub = Parser(group, bold: bold, font: font)
+                return sub.parseSequence()
             }
 
             if c == "\\" {
                 let cmd = readCommandName()
                 switch cmd {
                 case "frac", "dfrac", "tfrac":
-                    let num = parseArgOmml()
-                    let den = parseArgOmml()
+                    let num = parseAtom(asArgument: true)
+                    let den = parseAtom(asArgument: true)
                     return "<m:f><m:num>\(num)</m:num><m:den>\(den)</m:den></m:f>"
 
                 case "sqrt":
@@ -339,43 +311,49 @@ enum LatexToOmml {
                             idx += 1
                         }
                         if peek() == "]" { idx += 1 }
-                        var dp = Parser(degStr)
-                        degXml = dp.parseSequence(stopAt: nil)
+                        var dp = Parser(degStr, bold: bold, font: font)
+                        degXml = dp.parseSequence()
                         degHide = ""
                     }
-                    let rad = parseArgOmml()
+                    let rad = parseAtom(asArgument: true)
                     return "<m:rad><m:radPr>\(degHide)</m:radPr><m:deg>\(degXml)</m:deg><m:e>\(rad)</m:e></m:rad>"
 
                 case "left":
+                    let start = idx
                     let beg = readDelimiterChar()
-                    let inner = parseSequence(stopAt: "\\right")
+                    let inner = parseSequence(untilRight: true)
                     let end = readDelimiterChar()
+                    // OMML requires a single delimiter glyph. Keep unfamiliar TeX intact.
+                    guard let beg, let end else { return mathRun("\\left" + String(chars[start..<idx])) }
                     return "<m:d><m:dPr><m:begChr m:val=\"\(escapeXML(beg))\"/><m:endChr m:val=\"\(escapeXML(end))\"/></m:dPr><m:e>\(inner)</m:e></m:d>"
 
-                case "text", "textrm", "mathrm", "operatorname", "mbox":
-                    let txt = readBalancedGroup()
-                    return LatexToOmml.mathRun(txt, style: "p")
+                case "middle":
+                    let start = idx
+                    return mathRun(readDelimiterChar() ?? ("\\middle" + String(chars[start..<idx])))
 
-                case "textit", "mathit":
+                case "text", "textrm", "operatorname", "mbox":
                     let txt = readBalancedGroup()
-                    return LatexToOmml.mathRun(txt, style: "i")
+                    return mathRun(txt)
 
-                case "textbf", "mathbf", "boldsymbol", "bm":
+                case "textit":
                     let txt = readBalancedGroup()
-                    return LatexToOmml.mathRun(txt, style: "b")
+                    return mathRun(txt, style: "i")
 
-                case "mathcal":
+                case "textbf":
                     let txt = readBalancedGroup()
-                    let mapped = txt.map { LatexToOmml.mathcalMap[$0] ?? String($0) }.joined()
-                    return LatexToOmml.mathRun(mapped, style: "p")
+                    return mathRun(txt, style: "b")
 
-                case "mathbb":
-                    let txt = readBalancedGroup()
-                    let mapped = txt.map { LatexToOmml.mathbbMap[$0] ?? String($0) }.joined()
-                    return LatexToOmml.mathRun(mapped, style: "p")
+                case "boldsymbol", "bm":
+                    var sub = Parser(readBalancedGroup(), bold: true, font: font)
+                    return sub.parseSequence()
+
+                case "mathrm", "mathit", "mathbf", "mathcal", "mathbb":
+                    // A math alphabet changes the glyphs, but its argument still contains math.
+                    var sub = Parser(readBalancedGroup(), bold: bold, font: cmd)
+                    return sub.parseSequence()
 
                 case "hat", "bar", "overline", "tilde", "vec", "dot":
-                    let inner = parseArgOmml()
+                    let inner = parseAtom(asArgument: true)
                     let accChr: String
                     switch cmd {
                     case "hat": accChr = "\u{0302}"
@@ -390,22 +368,16 @@ enum LatexToOmml {
                     return ""
 
                 case "\\":
-                    return LatexToOmml.mathRun(" ", style: "p")
+                    return mathRun(" ")
 
                 default:
-                    if let sym = LatexToOmml.symbolMap[cmd] {
-                        return LatexToOmml.mathRun(sym, style: "p")
-                    }
-                    if LatexToOmml.operatorWords.contains(cmd) {
-                        return LatexToOmml.mathRun(cmd, style: "p")
-                    }
-                    return LatexToOmml.mathRun(cmd, style: "p")
+                    return mathRun(LatexToOmml.symbolMap[cmd] ?? cmd)
                 }
             }
 
-            // Plain single character or number run
+            // A bare argument consumes one digit, even in \frac12 or x^23.
             idx += 1
-            if c.isNumber {
+            if c.isNumber && !asArgument {
                 var num = String(c)
                 while let next = peek(), next.isNumber || next == "." {
                     // Don't consume trailing period if followed by non-digit
@@ -421,11 +393,13 @@ enum LatexToOmml {
                         idx += 1
                     }
                 }
-                return LatexToOmml.mathRun(num, style: "p")
+                return mathRun(num)
             }
 
             if c.isLetter {
-                return LatexToOmml.mathRun(String(c), style: "i")
+                if font == "mathcal", let glyph = LatexToOmml.mathcalMap[c] { return mathRun(glyph) }
+                if font == "mathbb", let glyph = LatexToOmml.mathbbMap[c] { return mathRun(glyph) }
+                return mathRun(String(c), style: "i")
             }
 
             // Operators / punctuation
@@ -434,7 +408,7 @@ enum LatexToOmml {
             case "-": displayChar = "−"
             default: displayChar = String(c)
             }
-            return LatexToOmml.mathRun(displayChar, style: "p")
+            return mathRun(displayChar)
         }
     }
 }

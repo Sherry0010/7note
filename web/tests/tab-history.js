@@ -143,5 +143,98 @@
     expect(before + after, 'reopened content');
     command('toggleMode');
   }
-  return checks + ' tab history and blank paragraph checks passed';
+  // Edit a different paragraph, then reopen from Markdown without a cached document.
+  for (const sample of [
+    'a\n\\=', 'a\n\\==', 'a\n\\-', 'a\n\\--',
+    '\\# heading', '\\- item', '1\\. item', '\\$x\\$ and $y$ and `$z$`',
+    '# 标题 \\$x\\$ 与 $y$ \\#', '### \\###', '## C#',
+    '\\$\\$start\\$\\$', '£ \uE000 \\$word\\$ and **\\$strong\\$**',
+    '````md\n```\n# text\n$code$\n$$\n```\n````',
+    '~~~~~\n````\n~~~~\n~~~~~',
+    '![space](<folder/a b.png> "a \\"title\\"")',
+    '甲 ![p](a.png) 乙', '> ![p](a.png)', '- ![p](a.png)',
+    '![p](a.png)', '![p](a.png)![q](b.png)', '![brackets](<x (y).png>)',
+    '甲 <img src="a.png" width="120" /> 乙', '<img src="a.png" width="120" />',
+  ]) {
+    open('sample-' + checks + '.md', sample + '\n\nTail');
+    command('toggleMode');
+    editor.state.doc.check();
+    const image = document.querySelector('.image-node img');
+    if (/!\[|<img /.test(sample) && !image) throw Error('missing image ' + sample);
+    if (sample.includes('width="120"') && image.style.width !== '120px') throw Error('lost width');
+    if (sample.startsWith('\\') && editor.state.doc.firstChild.type.name !== 'paragraph') throw Error('lost escape');
+    if (sample.includes('$y$') && document.querySelectorAll('.ProseMirror .math-inline').length !== 1) throw Error('math altered');
+    if (sample === '![p](a.png)') {
+      editor.chain().setNodeSelection(1).updateAttributes('image', { width: 180 }).run();
+      if (image.style.width !== '180px') throw Error('image resizing failed');
+    }
+    if (sample.startsWith('甲 ')) editor.commands.insertContentAt(2, '字');
+    append('!');
+    const edited = editor.state.doc;
+    command('toggleMode');
+    open('sample-reopened-' + checks + '.md', source.value);
+    command('toggleMode');
+    editor.state.doc.check();
+    if (!edited.eq(editor.state.doc)) throw Error('changed on reopen ' + sample + ' → ' + source.value);
+    checks++;
+    command('toggleMode');
+  }
+  // A comparison of two parsed trees alone cannot detect a link lost on the first parse.
+  for (const [sample, href, title, alt] of [
+    ['[$x$](formula.md)', 'formula.md', null],
+    ['[行内 $x$](doc.md "公式")', 'doc.md', '公式'],
+    ['[见 $x$ 处](doc.md)', 'doc.md', null],
+    ['[![diagram](figure.png) 和 $f(x)$](<a b.pdf> "doc")', 'a b.pdf', 'doc', 'diagram'],
+    ['# [$x$ 与 $y$](index.md)', 'index.md', null],
+    ['[here](<folder/a b.md>)', 'folder/a b.md', null],
+    ['[**here**](<folder/(a b).md> "a \\"title\\"")', 'folder/(a b).md', 'a "title"'],
+    ['[![abc](a.png)](b.pdf)', 'b.pdf', null, 'abc'],
+    ['[before ![abc](a.png) after](<b c.pdf> "doc")', 'b c.pdf', 'doc'],
+    ['[![a](a.png) ![b](b.png)](b.pdf)', 'b.pdf', null, 'a'],
+    ['# [![file](<x y.png> "icon")](<a b.pdf> "doc")', 'a b.pdf', 'doc', 'file'],
+    ['[<img src="a.png" width="90" alt="pic" />](b.pdf)', 'b.pdf', null, 'pic'],
+    ['![C:\\test\\foo](a.png)', null, null, 'C:\\test\\foo'],
+    ['![clip\\]board\\[.png](a.png)', null, null, 'clip]board[.png'],
+  ]) {
+    let text = sample + '\n\nTail', initial;
+    for (let pass = 0; pass <= 5; ++pass) {
+      open('reparse-' + checks + '-' + pass + '.md', text);
+      command('toggleMode');
+      editor.state.doc.check();
+      const block = editor.state.doc.firstChild, child = block.firstChild;
+      const link = child.marks.find(mark => mark.type.name === 'link');
+      if (href && (link?.attrs.href !== href || link.attrs.title !== title)) throw Error('lost target or title: ' + text);
+      if (alt && (child.type.name !== 'image' || child.attrs.alt !== alt)) throw Error('lost alt: ' + text);
+      if (sample.includes('**') && !child.marks.some(mark => mark.type.name === 'bold')) throw Error('lost link formatting');
+      if (href && !block.content.content.every(node => node.marks.some(m => m.type.name === 'link' &&
+        m.attrs.href === href && m.attrs.title === title))) throw Error('split link around inline content: ' + text);
+      if (sample.includes('$') && !block.content.content.some(node => node.type.name === 'inlineMath')) {
+        throw Error('linked formula no longer editable: ' + text);
+      }
+      if (initial && !initial.eq(block)) throw Error('changed after ' + pass + ' edits: ' + text);
+      initial = block;
+      append('!');
+      command('toggleMode');
+      text = source.value;
+    }
+    checks++;
+  }
+  for (const sample of ['- [见 $x$ 处](doc.md)', '> [见 $x$ 处](doc.md)', '- [x] [见 $x$ 处](doc.md)',
+    '| label | link |\n|---|---|\n| text | [$x$](doc.md) |']) {
+    let text = sample + '\n\nTail';
+    for (let n = 0; n < 3; ++n) {
+      open('math-link-' + checks + '-' + n + '.md', text);
+      command('toggleMode');
+      const math = [];
+      editor.state.doc.descendants(node => { if (node.type.name === 'inlineMath') math.push(node); });
+      if (math.length !== 1 || !math[0].marks.some(m => m.type.name === 'link' && m.attrs.href === 'doc.md')) {
+        throw Error('lost nested formula link: ' + text);
+      }
+      append('!');
+      command('toggleMode');
+      text = source.value;
+    }
+    checks++;
+  }
+  return checks + ' tab history and Markdown round-trip checks passed';
 })()

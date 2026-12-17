@@ -10,7 +10,7 @@ export function settingsControl(id: string, title: string, description = '', uni
 }
 
 export function bindSettingsControls<T extends Record<string, boolean | number | string>>(
-  prefix: string, settings: T, update: (settings: T) => void, disabled: string[],
+  prefix: string, settings: T, update: (change: Partial<T>) => void, disabled: string[],
 ): void {
   for (const [key, value] of Object.entries(settings)) {
     const input = document.getElementById(prefix + key) as HTMLInputElement | null;
@@ -23,7 +23,7 @@ export function bindSettingsControls<T extends Record<string, boolean | number |
         input.value = String(value);
         return;
       }
-      update({ ...settings, [key]: input.type === 'checkbox' ? input.checked : input.valueAsNumber });
+      update({ [key]: input.type === 'checkbox' ? input.checked : input.valueAsNumber } as Partial<T>);
     };
   }
 }

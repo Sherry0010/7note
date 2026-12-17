@@ -118,7 +118,7 @@ export class VersionHistory {
   private source = false;
   private busy = false;
 
-  constructor() {
+  constructor(private readonly onClose: () => void) {
     this.panel.id = 'version-history';
     this.prompt.id = 'version-prompt';
     for (const dialog of [this.panel, this.prompt]) {
@@ -159,6 +159,7 @@ export class VersionHistory {
     this.ctx = undefined;
     this.selected = undefined;
     this.content = undefined;
+    queueMicrotask(this.onClose);
   }
 
   private get chooser() { return this.panel.querySelector<HTMLSelectElement>('#version-doc')!; }

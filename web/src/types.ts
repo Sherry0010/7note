@@ -12,7 +12,12 @@ export type EditorFontSize = 'compact' | 'standard' | 'large';
 export type EditorWidth = 'narrow' | 'standard' | 'wide';
 export type AppLanguage = 'zh' | 'en';
 
-export interface RemoteFileRef {
+export interface Connection {
+  identity?: string;
+  connectionId?: string;
+}
+
+export interface RemoteFileRef extends Connection {
   hostId: string;
   hostAlias: string;
   remotePath: string;
@@ -20,7 +25,7 @@ export interface RemoteFileRef {
   revision?: string;
 }
 
-export interface SSHHostInfo {
+export interface SSHHostInfo extends Connection {
   id: string;
   alias: string;
   hostName: string;
@@ -42,7 +47,22 @@ export interface SSHDirEntry {
   mtime: number;
 }
 
+export interface LocalFile {
+  filePath: string;
+  title: string;
+  content: string;
+  revision?: string;
+  fileIdentity?: string;
+}
+
 export interface NoteTab {
+  revision?: string;
+  fileIdentity?: string;
+  // Only newly imported clipboard/drop URLs are eligible for extraction.
+  imports?: string[];
+  imageSourceDirectory?: string;
+  imageOrigins?: Record<string, string>;
+  editNumber?: number;
   restorePending?: boolean;
   id: string;
   title: string;
@@ -78,10 +98,18 @@ export interface PersistedSession {
   fontSize?: EditorFontSize;
   editorWidth?: EditorWidth;
   autoSaveFiles?: boolean;
+  autoReload?: boolean;
+  watchLocalFiles?: boolean;
   docxFirstLineIndent?: boolean;
   docxStripColors?: boolean;
   language?: AppLanguage;
   tabs?: Array<{
+    revision?: string;
+    fileIdentity?: string;
+    reopenFromDisk?: boolean;
+    imports?: string[];
+    imageSourceDirectory?: string;
+    imageOrigins?: Record<string, string>;
     restorePending?: boolean;
     id: string;
     awaitingRemote?: boolean;
@@ -136,10 +164,8 @@ export interface UpdateCheckResult {
   currentVersion?: string;
   latestVersion?: string;
   notes?: string;
-  publishedAt?: string;
   downloadUrl?: string;
   htmlUrl?: string;
-  assetName?: string;
   sha256?: string;
   canAutoInstall?: boolean;
   error?: string;
@@ -149,7 +175,8 @@ export interface NativeCommand {
   type:
     | 'showVersionHistory'
     | 'quickBackup'
-    | 'prepareClose'
+    | 'organizeImages'
+    | 'localFilesChanged'
     | 'newTab'
     | 'closeTab'
     | 'save'

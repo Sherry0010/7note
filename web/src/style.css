@@ -1931,6 +1931,9 @@ body[data-appearance="dark"] .tiptap ul[data-type="taskList"] li > label input[t
 
 /* Resizable Images (All 4 edges + 4 corners draggable) */
 .image-node {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
   margin: 14px 0;
   line-height: 0;
 }
@@ -3680,7 +3683,7 @@ body[data-appearance="dark"] .ssh-host-tag.connected {
   font-variant-numeric: tabular-nums;
 }
 
-#ssh-change-dialog {
+#image-organizer, #ssh-change-dialog, #export-error {
   width: min(430px, 90vw);
   max-height: 90vh;
   margin: auto;
@@ -3693,11 +3696,13 @@ body[data-appearance="dark"] .ssh-host-tag.connected {
   font: 13px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
 }
 
-#ssh-change-dialog::backdrop {
+#image-organizer::backdrop, #ssh-change-dialog::backdrop, #export-error::backdrop {
   background: rgba(18, 16, 21, .32);
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
 }
+
+#export-error p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow: auto; user-select: text; }
 
 #ssh-change-heading {
   display: flex;
@@ -3720,10 +3725,20 @@ body[data-appearance="dark"] .ssh-host-tag.connected {
 
 #ssh-change-file small { font-size: 12px; color: var(--g-text-muted); }
 #ssh-change-info p + p { color: var(--g-text-sec); margin-top: 6px; }
-#ssh-change-dialog footer { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 20px; }
-#ssh-change-dialog button { padding: 7px 14px; font-size: 12.5px; }
+#image-organizer { width: min(470px, 90vw); }
+#image-organizer h2 { font-size: 18px; margin-bottom: 4px; }
+#image-organizer p, #images-count { color: var(--g-text-sec); }
+#image-organizer > label:not([hidden]) { display: block; margin: 14px 0; }
+#image-organizer label button { display: block; width: 100%; margin-top: 4px; text-align: left; overflow-wrap: anywhere; white-space: normal; }
+#image-organizer fieldset { display: flex; gap: 24px; border: 0; margin-top: 14px; }
+#image-organizer input { accent-color: var(--g-accent); vertical-align: middle; }
+#image-organizer details, #images-risk { color: var(--g-danger); }
+#image-organizer pre { max-height: 100px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#image-organizer button:disabled { opacity: .45; cursor: default; }
+#image-organizer footer, #ssh-change-dialog footer, #export-error footer { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 20px; }
+#image-organizer button, #ssh-change-dialog button, #export-error button { padding: 7px 14px; font-size: 12.5px; }
 #ssh-change-dialog button:focus-visible { outline: 2px solid var(--g-accent); outline-offset: 2px; }
-#ssh-change-dialog .primary { background: var(--g-accent); color: var(--g-canvas); }
+#image-organizer .primary, #ssh-change-dialog .primary, #export-error .primary { background: var(--g-accent); color: var(--g-canvas); }
 #ssh-change-overwrite { color: var(--g-danger); border-color: currentColor; }
 
 #editor-scroll .ssh-resume { display: block; margin: 3rem auto 0; }

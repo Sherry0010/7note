@@ -467,7 +467,7 @@
                 <div class="setting-row-top">
                   <div class="setting-row-info">
                     <div class="setting-row-label" data-i18n="settings.notesDir">默认笔记保存目录</div>
-                    <div class="setting-row-desc" data-i18n="settings.notesDirDesc">纯文本保存为单文件；含图片自动打包为同名文件夹 + assets</div>
+                    <div class="setting-row-desc" data-i18n="settings.notesDirDesc">Markdown 原位保存。新粘贴或拖入的图片存入同级「文件名.assets」目录。</div>
                   </div>
                   <div class="setting-actions">
                     <button id="btn-open-notes-dir" class="pill-btn" type="button" data-i18n="settings.openInFinder">在访达打开</button>
@@ -512,6 +512,28 @@
                 </div>
                 <label class="toggle-switch">
                   <input id="toggle-autosave" type="checkbox" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-row-info">
+                  <div class="setting-row-label" data-i18n="settings.watchLocal">监听本地文件变化</div>
+                  <div class="setting-row-desc" data-i18n="settings.watchLocalDesc">关闭后仍会在保存前检查磁盘上的文件。</div>
+                </div>
+                <label class="toggle-switch">
+                  <input id="toggle-watch-local" type="checkbox" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-row-info">
+                  <div class="setting-row-label" data-i18n="settings.autoReload">无未保存修改时自动重新载入</div>
+                  <div class="setting-row-desc" data-i18n="settings.autoReloadDesc">本地与 SSH 共用。关闭时仍检测外部修改，重新载入前会询问。</div>
+                </div>
+                <label class="toggle-switch">
+                  <input id="toggle-auto-reload" type="checkbox" />
                   <span class="toggle-track"></span>
                 </label>
               </div>
@@ -777,6 +799,7 @@
     <button id="ctx-detach-tab" class="ctx-menu-item" type="button" data-i18n="ctx.detach">移到新窗口</button>
     <button id="ctx-new-window" class="ctx-menu-item" type="button"><span data-i18n="ctx.newWindow">新建窗口</span><span class="ctx-kbd">⌘N</span></button>
     <div class="ctx-menu-sep"></div>
+    <button id="ctx-organize" class="ctx-menu-item" type="button" data-i18n="images.organize">整理图片目录…</button>
     <button id="ctx-close-tab" class="ctx-menu-item" type="button"><span data-i18n="ctx.closeTab">关闭标签</span><span class="ctx-kbd">⌘W</span></button>
     <button id="ctx-close-others" class="ctx-menu-item" type="button" data-i18n="ctx.closeOthers">关闭其他标签</button>
   </div>

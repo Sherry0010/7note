@@ -45,13 +45,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let windowId: String
     let bridge: WebBridge
     var onThemeSynced: ((String) -> Void)?
-    var onWindowClosed: ((MainWindowController) -> Void)?
+    var onWindowClosed: (@MainActor (MainWindowController) -> Void)?
+    var onCloseRequested: ((MainWindowController) -> Void)?
     var onBecameKey: ((MainWindowController) -> Void)?
 
     private let webView: DroppableWebView
-    private var isWebReady = false
-    private var isClosing = false
-    private var pendingClose: ((Bool) -> Void)?
+    private(set) var isWebReady = false
+    var isClosing = false
     private var pendingURLs: [URL] = []
 
     init(
@@ -143,7 +143,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             pendingURLs.append(contentsOf: urls)
             return
         }
-        let files = urls.compactMap { WebBridge.readMarkdownFile(at: $0) }
+        let files = WebBridge.openMarkdownFiles(urls)
         if !files.isEmpty {
             bridge.sendCommand(type: "openFiles", payload: files)
         }
@@ -151,6 +151,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func handleWebReady() {
         isWebReady = true
+        UpdateManager.confirmLaunch()
         if !pendingURLs.isEmpty {
             let queued = pendingURLs
             pendingURLs.removeAll()
@@ -168,50 +169,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard !isClosing else { return false }
-        guard isWebReady else { return true }
-        prepareForClose { [weak self] flushed in
-            guard let self else { return }
-            if flushed || Self.confirmCloseWithoutBackup(quitting: false) {
-                self.window?.close()
-            } else {
-                self.cancelClose()
-            }
-        }
+        if !isClosing { onCloseRequested?(self) }
         return false
-    }
-
-    // Quit can take over an in-flight window close. Only the latest completion
-    // may decide whether to close, and we never request the same flush twice.
-    func prepareForClose(_ completion: @escaping (Bool) -> Void) {
-        isClosing = true
-        guard isWebReady else {
-            completion(true)
-            return
-        }
-        let alreadyWaiting = pendingClose != nil
-        pendingClose = completion
-        guard !alreadyWaiting else { return }
-        bridge.requestCloseFlush { [weak self] success in
-            guard let self else { return }
-            let finish = self.pendingClose
-            self.pendingClose = nil
-            finish?(success)
-        }
-    }
-
-    func cancelClose() {
-        isClosing = false
-    }
-
-    static func confirmCloseWithoutBackup(quitting: Bool) -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "未能确认最新修改已备份"
-        alert.informativeText = "SSH 正文不会保存在这台 Mac 的会话中。继续操作可能丢失尚未保存的内容。你可以取消，手动保存文档后重试。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: quitting ? "仍然退出" : "仍然关闭")
-        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func windowWillClose(_ notification: Notification) {

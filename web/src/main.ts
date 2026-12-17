@@ -1,7 +1,10 @@
 import 'katex/dist/katex.min.css';
 import './style.css';
 import { version as appVersion } from '../package.json';
-import { isNativeApp, nativeBridge, type RemoteStatus } from './bridge';
+import { isNativeApp, nativeBridge, type RemoteStatus, type SaveRequest } from './bridge';
+import { changedDocument, CloseBatch, isDirty, type CloseChoice } from './closeBatch';
+import { activeImports, adoptImports, imageReferences, isWebImage, portableText, saveImages, verifyImagePaths, type OrganizeOptions } from './imageReferences';
+import { chooseImageOrganization } from './imageOrganizer';
 import { MarkdownEditor } from './editor';
 import { applyDomTranslations, translate } from './i18n';
 import { SourceHistory } from './sourceHistory';
@@ -20,6 +23,7 @@ import type {
   EditorViewMode,
   EditorWidth,
   NativeCommand,
+  LocalFile,
   NoteTab,
   OutlineItem,
   PersistedSession,
@@ -76,6 +80,8 @@ const BG_COLORS = [
 const ICON_FILE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="tab-file-icon"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
 const ICON_CLOSE = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
 
+type Organization = ReturnType<typeof saveImages> & { options: OrganizeOptions };
+
 class SevenNoteApp {
   private tabs: NoteTab[] = [];
   private activeTabId = '';
@@ -93,6 +99,17 @@ class SevenNoteApp {
   private fontSize: EditorFontSize = 'standard';
   private editorWidth: EditorWidth = 'standard';
   private autoSaveFiles = false;
+  private autoReload = false;
+  private watchLocalFiles = true;
+  private watched = '';
+  private readonly localChecks = new WeakMap<NoteTab, number>();
+  private readonly reloading = new WeakMap<NoteTab, {task: Promise<void>; fileIdentity?: string}>();
+  private organizing = false;
+  private closeToken?: string;
+  private closingTabs?: NoteTab[];
+  private readonly deferredLocal = new Set<string>();
+  private closeBatch?: CloseBatch;
+  private frozen = false;
   private docxFirstLineIndent = false;
   private docxStripColors = false;
   private language: AppLanguage = 'zh';
@@ -110,12 +127,15 @@ class SevenNoteApp {
   private sshHosts: SSHHostInfo[] = [];
   private activeSshHostId: string | null = null;
   private activeSshDir = '~';
+  private directoryIdentity?: string;
   private sshEntries: SSHDirEntry[] = [];
   private sshPopoverOpen = false;
   private sshModalMode: 'none' | 'add' | 'password' = 'none';
   private pendingPwHostId: string | null = null;
   private directoryRequest = 0;
-  private readonly external = new WeakMap<NoteTab, RemoteStatus>();
+  private hostsRequest = 0;
+  private readonly connecting = new Map<string, object>();
+  private readonly external = new WeakMap<NoteTab, RemoteStatus & {fileIdentity?: string}>();
   private readonly dismissed = new WeakMap<NoteTab, string>();
   private readonly loadingRemote = new WeakSet<NoteTab>();
   private readonly opening = new Set<string>();
@@ -131,6 +151,7 @@ class SevenNoteApp {
   });
 
   // Auto-update state
+  private updateRequest = 0;
   private pendingUpdate: UpdateCheckResult | null = null;
   private updateModalOpen = false;
   private updateDownloading = false;
@@ -142,7 +163,8 @@ class SevenNoteApp {
     if (error) this.showToast(`${this.t('backup.failed')} · ${tab.title} · ${error}`);
     if (tab === this.getActiveTab()) this.updateBackupStatus(tab);
   });
-  private readonly saving = new WeakSet<NoteTab>();
+  private readonly saving = new Map<NoteTab, Promise<boolean>>();
+  private readonly discarded = new WeakSet<NoteTab>();
   private readonly fileTimers = new WeakMap<NoteTab, number>();
   private restoring = false;
   private readonly sourceHistories = new WeakMap<NoteTab, SourceHistory>();
@@ -197,7 +219,10 @@ class SevenNoteApp {
   private elSettingDefaultBadge = document.getElementById('setting-default-badge')!;
   private elBtnSetDefaultApp = document.getElementById('btn-set-default-app') as HTMLButtonElement;
   private elToggleFormatBar = document.getElementById('toggle-format-bar') as HTMLInputElement;
+  private elOrganize = document.getElementById('ctx-organize') as HTMLButtonElement;
   private elToggleAutoSave = document.getElementById('toggle-autosave') as HTMLInputElement;
+  private elAutoReload = document.getElementById('toggle-auto-reload') as HTMLInputElement;
+  private elWatchLocal = document.getElementById('toggle-watch-local') as HTMLInputElement;
   private elToggleDocxIndent = document.getElementById('toggle-docx-indent') as HTMLInputElement;
   private elToggleDocxStripColors = document.getElementById('toggle-docx-strip-colors') as HTMLInputElement;
   private elAboutVersion = document.getElementById('about-version')!;
@@ -277,6 +302,14 @@ class SevenNoteApp {
         this.updateTableBar();
         this.updateFormatBarState();
       },
+      activeTab: () => this.viewMode === 'render' ? this.getActiveTab() : undefined,
+      imported: (tab, markdown) => {
+        if (!this.tabs.includes(tab)) return;
+        this.handleContentChanged(tab, markdown);
+        if (tab === this.getActiveTab()) this.loadActiveTabIntoEditor();
+      },
+      importsFinished: tab => { if (this.tabs.includes(tab)) void this.promptExternal(tab); },
+      importFailed: reason => this.showToast(this.t(reason === 'code' ? 'images.code' : 'images.interrupted')),
       onOpenLink: (url) => nativeBridge.openExternalUrl(url),
     });
 
@@ -289,10 +322,8 @@ class SevenNoteApp {
 
   private async init(): Promise<void> {
     const session = await nativeBridge.loadSession();
-    // Older installations opted in to local SSH snapshots. New SSH snapshots
-    // always stay on the host, and have a separate default-on preference.
-    const backup = session?.backup;
-    this.backups.configure(backup?.backupPath ? backup : { ...backup, remote: true }, []);
+    // A first explicit edit can store just one field, including remote=false.
+    this.backups.configure(session?.backup ?? {}, []);
     this.monitor.configure(session?.ssh ?? {});
 
     if (session) {
@@ -305,6 +336,8 @@ class SevenNoteApp {
       this.fontSize = session.fontSize ?? 'standard';
       this.editorWidth = session.editorWidth ?? 'standard';
       this.autoSaveFiles = Boolean(session.autoSaveFiles);
+      this.autoReload = session.autoReload === true;
+      this.watchLocalFiles = session.watchLocalFiles !== false;
       this.docxFirstLineIndent = Boolean(session.docxFirstLineIndent);
       this.docxStripColors = Boolean(session.docxStripColors);
       this.language = session.language === 'en' ? 'en' : 'zh';
@@ -324,18 +357,24 @@ class SevenNoteApp {
         let content = readBlankParagraphs(savedTab.content ?? '');
         let savedContent = savedTab.content === savedTab.savedContent ? content : readBlankParagraphs(savedTab.savedContent ?? '');
 
-        // Refresh clean on-disk files so external edits stay in sync
-        if (savedTab.filePath && !savedTab.restorePending && savedTab.content === savedTab.savedContent) {
+        let { revision, fileIdentity } = savedTab;
+        // A crash snapshot may contain edits. Bind its old baseline only when
+        // the last confirmed text still matches the bytes we have just read.
+        if (savedTab.filePath && !savedTab.remote) {
           const disk = await nativeBridge.readFile(savedTab.filePath);
-          if (disk) disk.content = readBlankParagraphs(disk.content);
-          if (disk && disk.content !== content) {
-            try {
-              await this.backups.replacing({ ...savedTab, content, scrollTop: 0 });
-              content = disk.content;
-              savedContent = disk.content;
-            } catch {
-              // Preserve the old session but flag it as different from disk.
-              savedContent = disk.content;
+          if (disk) {
+            const actual = readBlankParagraphs(disk.content);
+            if (savedTab.reopenFromDisk || (!savedTab.restorePending && savedTab.content === savedTab.savedContent)) {
+              if (!savedTab.reopenFromDisk && actual !== content) {
+                try { await this.backups.replacing({ ...savedTab, content, scrollTop: 0 }); }
+                catch { /* A failed backup must not turn the cached copy into a new disk baseline. */ }
+              }
+              content = savedContent = actual;
+              revision = disk.revision;
+              fileIdentity = disk.fileIdentity;
+            } else if (!revision && actual === savedContent) {
+              revision = disk.revision;
+              fileIdentity = disk.fileIdentity;
             }
           }
         }
@@ -344,7 +383,8 @@ class SevenNoteApp {
           savedTab.isDraft && /^未命名草稿\s+\d+$/.test(savedTab.title) ? '未命名草稿' : savedTab.title;
 
         this.tabs.push({
-          id: savedTab.id,
+          id: savedTab.id, revision, fileIdentity,
+          imports: savedTab.imports, imageSourceDirectory: savedTab.imageSourceDirectory, imageOrigins: savedTab.imageOrigins,
           title: cleanTitle,
           filePath: savedTab.filePath,
           content,
@@ -353,7 +393,7 @@ class SevenNoteApp {
           restorePending: !awaitingRemote && savedTab.restorePending,
           awaitingRemote,
           scrollTop: savedTab.scrollTop ?? 0,
-          remote: savedTab.remote ?? null,
+          remote: savedTab.remote ? { ...savedTab.remote, connectionId: undefined } : null,
         });
       }
 
@@ -369,7 +409,7 @@ class SevenNoteApp {
     }
 
     for (const tab of this.tabs) {
-      if (this.isDirty(tab)) this.backups.edited(tab);
+      if (isDirty(tab)) this.backups.edited(tab);
     }
     this.applyTheme(this.theme);
     this.applyLanguage();
@@ -381,6 +421,20 @@ class SevenNoteApp {
     this.loadActiveTabIntoEditor();
     this.renderChrome();
     this.monitor.start();
+    window.__sevenNoteCheckImages = (text, paths) => {
+      if (!verifyImagePaths(text, paths)) return false;
+      // A missing source range must not pass verification just because both scans missed it.
+      const doc = this.mdEditor.editor.markdown?.parse(text);
+      if (!doc) return false;
+      let index = 0;
+      const matches = (node: typeof doc): boolean => node.type === 'image'
+        ? node.attrs?.src === paths[index++]
+        : (node.content ?? []).every(matches);
+      return matches(doc) && index === paths.length;
+    };
+    window.__sevenNoteClose = (phase, token, choice) => this.windowClose(phase, token, choice);
+    window.addEventListener('focus', () => this.registerFiles(true));
+    this.checkLocalFiles();
     if (this.tabs.some(tab => tab.remote)) {
       void this.refreshSshHosts();
       this.scheduleSaveSession();
@@ -392,14 +446,6 @@ class SevenNoteApp {
 
   private getActiveTab(): NoteTab {
     return this.tabs.find((t) => t.id === this.activeTabId) || this.tabs[0];
-  }
-
-  private isDirty(tab: NoteTab): boolean {
-    if (tab.restorePending) return true;
-    if (tab.isDraft) {
-      return tab.content.trim().length > 0 && tab.content !== tab.savedContent;
-    }
-    return tab.content !== tab.savedContent;
   }
 
   private createDraftTab(initialContent = '', customTitle?: string): NoteTab {
@@ -431,7 +477,7 @@ class SevenNoteApp {
   private dirOf(filePath: string | null): string | null {
     if (!filePath) return null;
     const idx = filePath.lastIndexOf('/');
-    return idx > 0 ? filePath.slice(0, idx) : null;
+    return idx >= 0 ? filePath.slice(0, idx) || '/' : null;
   }
 
   private loadActiveTabIntoEditor(): void {
@@ -455,7 +501,7 @@ class SevenNoteApp {
       };
       this.elEditorScroll.prepend(resume);
     }
-    this.mdEditor.setRemoteHost(tab.remote?.hostId ?? null);
+    this.mdEditor.setRemoteHost(tab.remote ? tab.remote.connectionId ?? 'offline' : null);
     this.mdEditor.setBaseDir(this.dirOf(tab.remote ? tab.remote.remotePath : tab.filePath));
 
     if (this.viewMode === 'render') {
@@ -478,8 +524,8 @@ class SevenNoteApp {
     this.monitor.activate(tab);
     if (tab.remote) {
       if (tab.awaitingRemote && this.monitor.phase(tab.remote.hostId) === 'online') void this.resumeRemote(tab);
-      void this.promptExternal(tab);
-    }
+    } else if (tab.filePath) this.checkLocalFiles([tab.filePath]);
+    void this.promptExternal(tab);
     this.updateOutline();
     this.updateStatusBar();
     this.updateLiveWatchUI();
@@ -492,12 +538,16 @@ class SevenNoteApp {
     }
   }
 
-  private handleContentChanged(): void {
-    const tab = this.getActiveTab();
+  private handleContentChanged(tab = this.getActiveTab(), imported?: string): void {
     if (!tab || tab.awaitingRemote) return;
     const previous = tab.content;
-    tab.content = this.viewMode === 'render' ? this.mdEditor.getMarkdown() : this.elSourceEditor.value;
-    if (tab.content !== previous) this.backups.edited(tab, previous);
+    tab.content = imported ?? (this.viewMode === 'render' ? this.mdEditor.getMarkdown() : this.elSourceEditor.value);
+    if (tab.content !== previous) {
+      adoptImports(tab);
+      tab.editNumber = (tab.editNumber ?? 0) + 1;
+      this.discarded.delete(tab);
+      this.backups.edited(tab, previous);
+    }
 
     // Auto-derive friendly title for drafts from first H1 if user wrote one
     if (tab.isDraft && !tab.filePath) {
@@ -525,8 +575,11 @@ class SevenNoteApp {
   private scheduleAutoSaveFile(tab: NoteTab): void {
     window.clearTimeout(this.fileTimers.get(tab));
     this.fileTimers.set(tab, window.setTimeout(() => {
-      if (!this.tabs.includes(tab) || !this.autoSaveFiles || !tab.filePath || tab.restorePending || !this.isDirty(tab)) return;
-      if (this.saving.has(tab) || (this.history?.isOpen && tab === this.getActiveTab())) {
+      if (!this.tabs.includes(tab) || !this.autoSaveFiles || !tab.filePath || tab.restorePending || !isDirty(tab)) return;
+      if (this.external.has(tab) || this.discarded.has(tab)) return;
+      const closing = this.closeToken && (!this.closingTabs || this.closingTabs.includes(tab));
+      if (closing || this.frozen || this.organizing || this.restoring || this.reloading.has(tab) ||
+          this.saving.has(tab) || (this.history?.isOpen && tab === this.getActiveTab())) {
         this.scheduleAutoSaveFile(tab);
         return;
       }
@@ -542,11 +595,20 @@ class SevenNoteApp {
   }
 
   private async persistSessionNow(): Promise<boolean> {
+    if (this.frozen) {
+      if (!this.closeBatch) this.scheduleSaveSession();
+      return false;
+    }
+    return nativeBridge.saveSession(this.sessionSnapshot());
+  }
+
+  private sessionSnapshot(tabs = this.tabs, activeTabId = this.activeTabId): PersistedSession {
     this.syncActiveTabContentFromEditor();
-    const session: PersistedSession = {
+    return {
+      autoReload: this.autoReload, watchLocalFiles: this.watchLocalFiles,
       backup: this.backups.settings,
       ssh: this.monitor.settings,
-      activeTabId: this.activeTabId,
+      activeTabId,
       sidebarOpen: this.sidebarOpen,
       formatBarOpen: this.formatBarOpen,
       immersiveMode: this.immersiveMode,
@@ -559,8 +621,13 @@ class SevenNoteApp {
       docxFirstLineIndent: this.docxFirstLineIndent,
       docxStripColors: this.docxStripColors,
       language: this.language,
-      tabs: this.tabs.map((t) => ({
+      tabs: tabs.map((t) => ({
         id: t.id,
+        revision: t.revision,
+        fileIdentity: t.fileIdentity,
+        imports: t.remote ? undefined : activeImports(t),
+        imageSourceDirectory: t.remote ? undefined : t.imageSourceDirectory,
+        imageOrigins: t.remote ? undefined : t.imageOrigins,
         title: t.title,
         filePath: t.filePath,
         content: t.remote ? '' : t.content,
@@ -569,15 +636,15 @@ class SevenNoteApp {
         scrollTop: t.scrollTop,
         isDraft: t.isDraft,
         restorePending: t.restorePending,
-        remote: t.remote ?? null,
+        remote: t.remote ? { ...t.remote, connectionId: undefined } : null,
       })),
     };
-    return nativeBridge.saveSession(session);
   }
 
   // ==================== Tab Operations ====================
 
   newTab(): void {
+    if (this.closeToken) return;
     this.syncActiveTabContentFromEditor();
     const tab = this.createDraftTab();
     this.tabs.push(tab);
@@ -600,224 +667,337 @@ class SevenNoteApp {
     this.scheduleSaveSession();
   }
 
-  async closeTab(id?: string): Promise<void> {
-    const targetId = id ?? this.activeTabId;
-    const idx = this.tabs.findIndex((t) => t.id === targetId);
-    if (idx === -1) return;
-
-    if (targetId === this.activeTabId) {
-      this.syncActiveTabContentFromEditor();
-    }
-    const tab = this.tabs[idx];
-
-    if (this.isDirty(tab)) {
-      window.clearTimeout(this.fileTimers.get(tab));
-      const content = tab.content;
-      const choice = await nativeBridge.confirmCloseUnsaved(tab.title, this.backups.onClose(tab));
-      if (this.tabs[idx] !== tab || tab.content !== content) return;
-      if (choice === 'cancel') {
-        if (this.autoSaveFiles && tab.filePath && !tab.restorePending) this.scheduleAutoSaveFile(tab);
-        return;
-      }
-      if (choice === 'save') {
-        const ok = await this.saveTab(tab, false);
-        if (!ok || this.tabs[idx] !== tab || this.isDirty(tab)) return;
-      }
-    }
-
-    if (this.backups.status(tab).changed || this.backups.status(tab).error) {
-      const previous = tab.content;
-      try {
-        await this.backups.flush([tab]);
-      } catch {
-        return; // Keep an unsaved tab accessible when the backup failed.
-      }
-      if (tab.content !== previous || this.tabs[idx] !== tab) return;
-    }
-    this.backups.stop(tab);
-    window.clearTimeout(this.fileTimers.get(tab));
-    const closingActive = targetId === this.activeTabId;
-    this.tabs.splice(idx, 1);
-    if (this.tabs.length === 0) {
-      const windowCount = await nativeBridge.getWindowCount();
-      if (windowCount > 1) {
-        nativeBridge.closeWindow();
-        return;
-      }
-      const fresh = this.createDraftTab();
-      this.tabs.push(fresh);
-      this.activeTabId = fresh.id;
-    } else if (closingActive) {
-      this.activeTabId = this.tabs[Math.max(0, idx - 1)].id;
-    }
-
-    if (closingActive) this.loadActiveTabIntoEditor();
-    this.renderChrome();
-    if (this.sidebarSource === 'remote') this.renderSshTree();
-    this.scheduleSaveSession();
-  }
-
-  detachTabToNewWindow(id: string): void {
-    if (this.tabs.length <= 1) return;
-    const idx = this.tabs.findIndex((t) => t.id === id);
-    if (idx === -1) return;
-
-    this.syncActiveTabContentFromEditor();
-    const [tab] = this.tabs.splice(idx, 1);
-    this.backups.stop(tab);
-    window.clearTimeout(this.fileTimers.get(tab));
-
-    if (tab.id === this.activeTabId) {
-      this.activeTabId = this.tabs[Math.max(0, idx - 1)].id;
-    }
-
-    this.loadActiveTabIntoEditor();
-    this.renderChrome();
-    void this.persistSessionNow();
-
-    nativeBridge.detachTab({
-      restorePending: tab.restorePending,
-      awaitingRemote: tab.awaitingRemote,
-      id: tab.id,
-      title: tab.title,
-      filePath: tab.filePath,
-      content: tab.content,
-      savedContent: tab.savedContent,
-      isDraft: tab.isDraft,
-      remote: tab.remote ?? null,
-    });
+  async closeTab(id = this.activeTabId): Promise<void> {
+    await this.closeTabs(this.tabs.filter(t => t.id === id));
   }
 
   private async closeOtherTabs(keepId: string): Promise<void> {
-    const others = this.tabs.filter((t) => t.id !== keepId).map((t) => t.id);
-    for (const id of others) {
-      await this.closeTab(id);
+    if (this.tabs.some(t => t.id === keepId)) await this.closeTabs(this.tabs.filter(t => t.id !== keepId));
+  }
+
+  private async closeTabs(tabs: NoteTab[], detach = false): Promise<void> {
+    if (!tabs.length || this.closeToken || this.prompting || this.organizing || this.restoring) return;
+    const token = 'tabs-' + Date.now();
+    this.closeToken = token;
+    this.closingTabs = tabs;
+    const settings = this.backups.beginClose(tabs);
+    try {
+      this.syncActiveTabContentFromEditor();
+      const work = this.pendingWork(tabs);
+      if (work.length && (await Promise.all(work)).includes(false)) return;
+      if (tabs.some(t => !this.tabs.includes(t))) return;
+      const batch = new CloseBatch(token, tabs, false, settings);
+      const dirty = tabs.filter(isDirty).map(t => changedDocument(t, this.backups));
+      if (!detach && (dirty.length || tabs.some(t => this.backups.status(t).changed || this.backups.status(t).error))) {
+        const choice = dirty.length ? await nativeBridge.confirmCloseUnsaved(dirty, this.language) : 'save';
+        if (choice === 'cancel') return;
+        const result = await this.applyClose(batch, choice);
+        if (result.warning) await nativeBridge.reportCloseWarning(result.warning, this.language);
+        if (!result.ok) return;
+      }
+      const closeWindow = tabs.length === this.tabs.length && await nativeBridge.getWindowCount() > 1;
+      if (!batch.valid(this.tabs) || this.pendingWork(tabs).length) return;
+      const current = this.getActiveTab();
+      const idx = this.tabs.indexOf(current);
+      const remaining = this.tabs.filter(t => !tabs.includes(t));
+      if (!remaining.length) remaining.push(this.createDraftTab());
+      const next = tabs.includes(current) ? remaining[Math.max(0, Math.min(idx - 1, remaining.length - 1))] : current;
+      if (isNativeApp()) {
+        // Commit the new list before removing recovery data from memory.
+        // This also keeps a failed session write from resurrecting a discard.
+        this.frozen = true;
+        document.body.inert = true;
+        if (this.saveSessionTimer) window.clearTimeout(this.saveSessionTimer);
+        try {
+          const session = this.sessionSnapshot(remaining, next.id);
+          const committed = detach ? await nativeBridge.detachTab(tabs[0], session) : await nativeBridge.saveSession(session);
+          if (!committed || !batch.valid(this.tabs)) {
+            this.showToast(this.t('close.sessionFailed'));
+            this.scheduleSaveSession();
+            return;
+          }
+        } finally {
+          this.frozen = false;
+          document.body.inert = false;
+        }
+      }
+      for (const tab of tabs) {
+        this.backups.stop(tab);
+        window.clearTimeout(this.fileTimers.get(tab));
+      }
+      this.tabs = remaining;
+      if (tabs.includes(current)) {
+        this.activeTabId = next.id;
+        this.loadActiveTabIntoEditor();
+      }
+      this.renderChrome();
+      if (this.sidebarSource === 'remote') this.renderSshTree();
+      if (!isNativeApp()) void this.persistSessionNow();
+      if (closeWindow) nativeBridge.closeWindow();
+    } finally {
+      this.closeToken = undefined;
+      this.closingTabs = undefined;
+      this.backups.resume(tabs.filter(t => this.tabs.includes(t)));
+      if (this.deferredLocal.size) {
+        this.checkLocalFiles([...this.deferredLocal]);
+        this.deferredLocal.clear();
+      }
+      void this.promptExternal(this.getActiveTab());
     }
   }
 
-  async saveActiveTab(forceSaveAs = false): Promise<boolean> {
-    this.syncActiveTabContentFromEditor();
-    const tab = this.getActiveTab();
-    return this.saveTab(tab, forceSaveAs);
+  detachTabToNewWindow(id: string): void {
+    const tab = this.tabs.find(t => t.id === id);
+    if (!isNativeApp() || !tab || this.tabs.length <= 1 || this.reloading.has(tab) || this.pendingWork([tab]).length) return;
+    void this.closeTabs([tab], true);
   }
 
-  private async saveTab(tab: NoteTab, forceSaveAs: boolean, explicit = true): Promise<boolean> {
-    if (tab.awaitingRemote || this.prompting || this.saving.has(tab) || this.restoring || (!explicit && tab.restorePending)) return false;
-    this.saving.add(tab);
+  async saveActiveTab(forceSaveAs = false): Promise<boolean> {
+    if (this.closeToken || this.organizing) return false;
+    this.syncActiveTabContentFromEditor();
+    return this.saveTab(this.getActiveTab(), forceSaveAs);
+  }
+
+  private saveTab(tab: NoteTab, forceSaveAs: boolean, explicit = true, organization?: Organization): Promise<boolean> {
+    if (!tab || tab.awaitingRemote || (explicit && this.prompting) || this.saving.has(tab) || this.reloading.has(tab) ||
+        this.restoring || (!explicit && tab.restorePending)) return Promise.resolve(false);
     const oldKey = documentKey(tab);
-    try {
-      const ok = await this.writeTab(tab, forceSaveAs);
+    const save = async () => {
+      for (let jobs = this.mdEditor.pendingImages(tab); jobs.length; jobs = this.mdEditor.pendingImages(tab)) {
+        if ((await Promise.all(jobs)).includes(false)) return false;
+      }
+      if (!this.tabs.includes(tab) || this.restoring || (explicit ? this.prompting :
+          this.external.has(tab) || this.discarded.has(tab) || tab.restorePending || !isDirty(tab))) return false;
+      const ok = tab.remote && !forceSaveAs ? await this.saveRemoteTab(tab)
+        : await this.writeTab(tab, forceSaveAs, explicit, organization);
       if (!ok) return false;
       if (explicit) tab.restorePending = false;
       this.scheduleSaveSession();
       this.renderChrome();
       try {
-        await this.backups.saved(tab, oldKey, forceSaveAs, explicit);
+        await this.backups.saved(tab, oldKey, explicit);
       } catch (error) {
-        this.showToast(`${this.t('backup.failed')} · ${error}`);
+        this.showToast(this.t('backup.failed') + ' · ' + error);
       }
       return true;
-    } finally {
+    };
+    const task = save().catch(err => {
+      this.showToast(String(err));
+      return false;
+    }).finally(() => {
       this.saving.delete(tab);
+      if (tab.filePath) this.checkLocalFiles([tab.filePath]);
+      void this.promptExternal(tab);
+    });
+    this.saving.set(tab, task);
+    return task;
+  }
+
+  private async organizeImages(): Promise<void> {
+    if (this.organizing || this.prompting || this.closeToken || this.restoring || this.history?.isOpen) return;
+    this.syncActiveTabContentFromEditor();
+    const tab = this.getActiveTab();
+    if (!tab.filePath || tab.remote || tab.restorePending || this.pendingWork([tab]).length || this.reloading.has(tab)) {
+      this.showToast(this.t('images.saveFirst'));
+      return;
+    }
+    if (this.external.has(tab)) {
+      void this.promptExternal(tab, true);
+      return;
+    }
+    const edit = tab.editNumber;
+    this.organizing = true;
+    try {
+      const prepared = saveImages(tab.content, tab, true, false);
+      const options = await chooseImageOrganization(tab.filePath, tab.imageSourceDirectory, prepared.images, this.language);
+      if (!options) return;
+      if (options.move) {
+        options.links = verifyImagePaths(prepared.content, prepared.images.map(image => image.src));
+        if (!options.links) throw Error(this.t('images.unverified'));
+      }
+      if (tab !== this.getActiveTab() || tab.editNumber !== edit || this.external.has(tab)) throw Error(this.t('backup.changed'));
+      document.body.inert = true;
+      const { days, count, mb } = this.backups.settings;
+      options.backup = { content: snapshotText(tab.content), name: this.t('images.before'), limits: { days, count, mb } };
+      await this.saveTab(tab, false, true, { ...prepared, options });
+    } catch (error) {
+      this.showToast(String(error));
+    } finally {
+      document.body.inert = false;
+      this.organizing = false;
+      void this.promptExternal(this.getActiveTab());
     }
   }
 
-  private async writeTab(tab: NoteTab, forceSaveAs: boolean): Promise<boolean> {
-    if (tab.remote && !forceSaveAs) {
-      return this.saveRemoteTab(tab);
-    }
-
-    const suggestedName = tab.title.endsWith('.md') ? tab.title : `${tab.title}.md`;
+  private syncSavedImages(tab: NoteTab, written: string, urls: Map<string, string | undefined>): boolean {
     const submitted = tab.content;
-    const result = await nativeBridge.saveFile({
-      filePath: tab.filePath,
-      suggestedName,
-      content: submitted,
-      forceSaveAs,
-    });
+    const imports = activeImports(tab);
+    tab.content = written;
+    if (!imports?.length) return false;
+    const active = tab === this.getActiveTab();
+    const replace = (src: string) => urls.get(src) ?? portableText(src, imports);
+    const patched = this.mdEditor.updateSavedImages(tab, submitted, active && this.viewMode === 'render', replace);
+    const history = this.sourceHistories.get(tab);
+    if (history) {
+      if (active && this.viewMode === 'source') history.rememberSelection(this.elSourceEditor);
+      history.replaceImages(urls, imports, submitted, written);
+    }
+    return this.viewMode === 'render' && patched;
+  }
 
-    if (!result.saved) return false;
-
-    const contentRewritten = tab.content === submitted && typeof result.content === 'string' && result.content !== submitted;
-    if (result.filePath) {
-      if (tab.remote) {
-        tab.remote = null;
+  private async writeTab(tab: NoteTab, forceSaveAs: boolean, explicit: boolean, organization?: Organization): Promise<boolean> {
+    const submitted = tab.content;
+    const edit = tab.editNumber;
+    const oldPath = tab.filePath;
+    const remote = tab.remote;
+    const current = () => this.tabs.includes(tab) && tab.content === submitted && tab.editNumber === edit &&
+      tab.remote === remote && tab.filePath === oldPath;
+    const selecting = forceSaveAs || !oldPath;
+    if (!selecting && !tab.revision) {
+      const baseline = await nativeBridge.readFile(oldPath);
+      if (!current()) return false;
+      if (baseline && readBlankParagraphs(baseline.content) === tab.savedContent) {
+        tab.revision = baseline.revision;
+        tab.fileIdentity = baseline.fileIdentity;
       }
-      tab.filePath = result.filePath;
-      tab.title = result.title || result.filePath.split('/').pop() || tab.title;
+    }
+    const organize = organization?.options;
+    const { images, content, imported } = organization ?? saveImages(submitted, tab, false, forceSaveAs);
+    const relative = forceSaveAs ? imageReferences(content).map(i => i.src)
+      .filter(src => !isWebImage(src) && !/^(?:\/|[\w+.-]+:)/.test(src)) : [];
+    const request: SaveRequest = {
+      filePath: oldPath,
+      suggestedName: /\.md$/i.test(tab.title) ? tab.title : tab.title + '.md',
+      content, forceSaveAs, images, organize,
+      expectedRevision: selecting ? undefined : tab.revision ?? 'unknown',
+      fileIdentity: selecting ? undefined : tab.fileIdentity,
+    };
+    while (current()) {
+      const result = await nativeBridge.saveFile(request);
+      if (!this.tabs.includes(tab) || tab.filePath !== oldPath || tab.remote !== remote) return false;
+      if (!result.saved) {
+        if (!result.conflict || !result.filePath || !result.revision || typeof result.content !== 'string') {
+          if (!selecting && result.missing) {
+            this.external.set(tab, { error: this.t('local.unavailable') });
+            this.renderTabs();
+          }
+          if (result.error) this.showToast(result.error);
+          return false;
+        }
+        const revision = result.revision;
+        if (!selecting) {
+          this.external.set(tab, { revision });
+          this.renderTabs();
+        }
+        if (!current() || !explicit || this.prompting || organize || this.history?.isOpen) return false;
+        this.prompting = true;
+        let choice;
+        try {
+          choice = await askExternalChange({
+            local: true, title: result.title ?? tab.title, host: result.filePath, language: this.language,
+            onSave: true, targetOnly: selecting, backup: true, dirty: isDirty(tab),
+          });
+        } finally { this.prompting = false; }
+        if (!current()) return false;
+        if (choice === 'keep') {
+          if (!selecting) this.dismissed.set(tab, revision);
+          return false;
+        }
+        if (choice === 'saveAs') return this.writeTab(tab, true, explicit);
+        if (choice === 'reload') {
+          this.selectTab(tab.id);
+          await this.reloadExternal(tab, revision);
+          return false;
+        }
+        if (choice !== 'overwrite') return false;
+        if (snapshotText(result.content) !== result.content) throw Error(this.t('backup.inlineOverwrite'));
+        const target = selecting
+          ? { ...tab, remote: null, isDraft: false, filePath: result.filePath, title: result.title ?? tab.title }
+          : tab;
+        await this.backups.create(target, 'beforeOverwrite', result.content);
+        Object.assign(request, {
+          filePath: result.filePath, forceSaveAs: false, isSaveAsTarget: selecting,
+          expectedRevision: revision, fileIdentity: result.fileIdentity,
+        });
+        continue;
+      }
+      const unchanged = current();
+      const priorDir = this.dirOf(oldPath);
+      const rewritten = result.content ?? content;
+      tab.remote = null;
+      tab.filePath = result.filePath ?? oldPath;
+      tab.title = result.title ?? tab.filePath?.split('/').pop() ?? tab.title;
       tab.isDraft = false;
-    }
-    tab.savedContent = result.content ?? submitted;
-    if (contentRewritten) tab.content = tab.savedContent;
-
-    if (tab.id === this.activeTabId) {
-      this.mdEditor.setRemoteHost(null);
-      this.mdEditor.setBaseDir(this.dirOf(tab.filePath));
-      if (contentRewritten) {
-        const scrollTop = this.elEditorScroll.scrollTop;
-        this.loadActiveTabIntoEditor();
-        this.elEditorScroll.scrollTop = scrollTop;
+      tab.savedContent = rewritten;
+      tab.revision = result.revision;
+      tab.fileIdentity = result.fileIdentity;
+      this.clearExternal(tab);
+      const active = tab === this.getActiveTab();
+      let reload = unchanged && rewritten !== submitted;
+      if (unchanged) {
+        if (reload && !organize) {
+          const urls = new Map(imported.map((uri, i) => [uri, result.imagePaths?.[i]]));
+          reload = !this.syncSavedImages(tab, rewritten, urls);
+        } else tab.content = rewritten;
+      } else if (this.autoSaveFiles) this.scheduleAutoSaveFile(tab);
+      if (organize) {
+        tab.imageSourceDirectory = undefined;
+        tab.imageOrigins = undefined;
       }
+      const dir = this.dirOf(tab.filePath);
+      if (active) {
+        this.mdEditor.setRemoteHost(null);
+        this.mdEditor.setBaseDir(dir);
+        if (reload) this.reloadKeepingPosition();
+        else if (this.viewMode === 'render' && (dir !== priorDir || remote)) this.mdEditor.refreshImageLocations();
+      }
+      if (forceSaveAs && dir !== priorDir && relative.length) {
+        if (priorDir) {
+          const origins = tab.imageOrigins ?? {};
+          tab.imageSourceDirectory ??= priorDir;
+          tab.imageOrigins = Object.fromEntries(relative.map(src => [src, Object.hasOwn(origins, src) ? origins[src] : priorDir]));
+        }
+        this.showToast(this.t('images.crossDir'), this.t('images.organize'), () => {
+          if (!this.tabs.includes(tab) || this.closeToken) return;
+          this.selectTab(tab.id);
+          void this.organizeImages();
+        });
+      }
+      if (result.warning) this.showToast(result.warning);
+      else if (organize) this.showToast(this.t('images.done'));
+      this.updateStatusBar();
+      return true;
     }
-
-    this.renderChrome();
-    this.updateStatusBar();
-    this.scheduleSaveSession();
-    return true;
+    return false;
   }
 
-  async exportActiveTabPdf(): Promise<void> {
-    this.syncActiveTabContentFromEditor();
-    const tab = this.getActiveTab();
-    if (!tab) return;
-
-    // Ensure rendered DOM reflects latest content even when exporting from source mode
-    this.mdEditor.setRemoteHost(tab.remote?.hostId ?? null);
-    this.mdEditor.setBaseDir(this.dirOf(tab.remote ? tab.remote.remotePath : tab.filePath));
-    if (this.viewMode === 'source') {
-      this.mdEditor.loadTab(tab);
-    }
-
-    const html = this.mdEditor.getExportHTML();
-    const baseName = tab.title.replace(/\.(md|markdown|mdown|mkd|txt)$/i, '') || '未命名';
-    const currentTheme = resolveTheme(this.theme);
-    const result = await nativeBridge.exportPdf({
-      html,
-      suggestedName: `${baseName}.pdf`,
-      filePath: tab.filePath,
-      accentColor: currentTheme.pdfAccentHex,
-    });
-
-    if (result.exported && result.filePath) {
-      this.showToast(
-        this.t('toast.exportedPdf', { name: result.title || `${baseName}.pdf` }),
-        this.t('toast.reveal'),
-        () => nativeBridge.revealInFinder(result.filePath!),
-      );
-    } else if (result.error) {
-      this.showToast(this.t('toast.exportFailed', { err: result.error }));
-    }
-  }
-
-  async exportActiveTabDocx(): Promise<void> {
+  private async exportActiveTab(format: 'pdf' | 'docx'): Promise<void> {
     this.toggleExportPopover(false);
-    this.syncActiveTabContentFromEditor();
     const tab = this.getActiveTab();
-    if (!tab) return;
+    if (!tab || tab.awaitingRemote || this.closeToken) return;
+    const pending = this.mdEditor.pendingImages(tab);
+    if (pending.length && (await Promise.all(pending)).includes(false)) return;
+    if (this.getActiveTab() !== tab || this.closeToken || this.mdEditor.pendingImages(tab).length) return;
+    if (tab.remote && !tab.remote.connectionId) { this.showToast(this.remoteUnavailable(tab)); return; }
 
-    this.mdEditor.setRemoteHost(tab.remote?.hostId ?? null);
+    this.syncActiveTabContentFromEditor();
+    this.mdEditor.setRemoteHost(tab.remote ? tab.remote.connectionId ?? 'offline' : null);
     this.mdEditor.setBaseDir(this.dirOf(tab.remote ? tab.remote.remotePath : tab.filePath));
-    if (this.viewMode === 'source') {
-      this.mdEditor.loadTab(tab);
-    }
+    if (this.viewMode === 'source') this.mdEditor.loadTab(tab);
 
-    const docJSON = this.mdEditor.getDocJSON();
-    const baseName = tab.title.replace(/\.(md|markdown|mdown|mkd|txt)$/i, '') || '未命名';
-    const result = await nativeBridge.exportDocx({
-      docJSON,
-      suggestedName: `${baseName}.docx`,
+    const base = tab.title.replace(/\.(md|markdown|mdown|mkd|txt)$/i, '') || '未命名';
+    const suggestedName = base + '.' + format;
+    const result = format === 'pdf' ? await nativeBridge.exportPdf({
+      html: this.mdEditor.getExportHTML(),
+      remoteHostId: tab.remote?.connectionId ?? null,
+      suggestedName,
+      filePath: tab.filePath,
+      accentColor: resolveTheme(this.theme).pdfAccentHex,
+    }) : await nativeBridge.exportDocx({
+      docJSON: this.mdEditor.getDocJSON(),
+      suggestedName,
       filePath: tab.remote ? tab.remote.remotePath : tab.filePath,
-      remoteHostId: tab.remote?.hostId ?? null,
+      remoteHostId: tab.remote?.connectionId ?? null,
       options: {
         firstLineIndent: this.docxFirstLineIndent,
         stripColors: this.docxStripColors,
@@ -826,12 +1006,20 @@ class SevenNoteApp {
 
     if (result.exported && result.filePath) {
       this.showToast(
-        this.t('toast.exportedDocx', { name: result.title || `${baseName}.docx` }),
+        this.t(format === 'pdf' ? 'toast.exportedPdf' : 'toast.exportedDocx', { name: result.title || suggestedName }),
         this.t('toast.reveal'),
         () => nativeBridge.revealInFinder(result.filePath!),
       );
     } else if (result.error) {
-      this.showToast(this.t('toast.exportFailed', { err: result.error }));
+      const dialog = document.createElement('dialog');
+      dialog.id = 'export-error';
+      dialog.setAttribute('aria-labelledby', 'export-error-message');
+      dialog.innerHTML = '<p id="export-error-message"></p><footer><button class="pill-btn primary" type="button">OK</button></footer>';
+      dialog.querySelector('p')!.textContent = this.t('toast.exportFailed', { err: result.error });
+      dialog.querySelector('button')!.onclick = () => dialog.close();
+      dialog.onclose = () => dialog.remove();
+      document.body.append(dialog);
+      dialog.showModal();
     }
   }
 
@@ -866,6 +1054,7 @@ class SevenNoteApp {
 
   async openFileDialog(): Promise<void> {
     const files = await nativeBridge.openFileDialog();
+    if (this.closeToken) return;
     if (files.length > 0) {
       this.openExternalFiles(files);
     }
@@ -874,7 +1063,7 @@ class SevenNoteApp {
   private openFileTab(file: Pick<NoteTab, 'title' | 'content' | 'filePath' | 'remote'>): void {
     // Replace the empty draft itself, so even an empty file starts with fresh history.
     const current = this.getActiveTab();
-    if (this.tabs.length === 1 && current.isDraft && !current.restorePending && !current.content.trim()) {
+    if (this.tabs.length === 1 && current.isDraft && !isDirty(current) && !current.content && !this.mdEditor.pendingImages(current).length) {
       this.backups.stop(current);
       this.tabs.pop();
     }
@@ -883,38 +1072,49 @@ class SevenNoteApp {
     this.activeTabId = tab.id;
   }
 
-  async openExternalFiles(files: Array<{ filePath: string; title: string; content: string }>): Promise<void> {
-    files = files.map(file => ({ ...file, content: readBlankParagraphs(file.content) }));
-    // Do all asynchronous protection before changing activeTabId. A session
-    // flush during I/O must never pair one tab's editor with another tab.
-    const protectedContent = new Map<NoteTab, string>();
-    if (isNativeApp()) {
-      for (const f of files) {
-        const tab = this.tabs.find(t => t.filePath === f.filePath);
-        if (!tab || this.isDirty(tab) || tab.content === f.content) continue;
-        const previous = tab.content;
-        try {
-          await this.backups.replacing(tab);
-          protectedContent.set(tab, previous);
-        } catch {
-          // Keep this tab intact, but still allow the other files to open.
-        }
+  async openExternalFiles(files: LocalFile[]): Promise<void> {
+    if (!files.length || this.closeToken || this.history?.isOpen || this.organizing) return;
+    // Wait before switching the active editor. A Finder rename can arrive during a write or reload.
+    for (const file of files) {
+      if (!file.fileIdentity) continue;
+      const moved = this.tabs.find(t => t.filePath && t.filePath !== file.filePath &&
+        (t.fileIdentity === file.fileIdentity || this.reloading.get(t)?.fileIdentity === file.fileIdentity));
+      if (!moved) continue;
+      const reload = this.reloading.get(moved);
+      const pending = this.saving.get(moved) ?? reload?.task;
+      if (!pending) continue;
+      const path = moved.filePath;
+      await pending.catch(() => {}); // The original operation reports its own error.
+      const fresh = await nativeBridge.readFile(file.filePath);
+      if (!fresh || fresh.fileIdentity !== file.fileIdentity) {
+        this.showToast(this.t('local.unavailable'));
+        return this.openExternalFiles(files.filter(f => f !== file));
       }
+      // Atomic external writes change the inode before their reload finishes.
+      if (reload?.fileIdentity === fresh.fileIdentity && moved.filePath === path) moved.fileIdentity = fresh.fileIdentity;
+      return this.openExternalFiles(files.map(f => f === file ? fresh : f));
     }
-    if (this.history?.isOpen) return;
     this.syncActiveTabContentFromEditor();
-    for (const f of files) {
-      const existing = this.tabs.find((t) => t.filePath === f.filePath);
+    for (const file of files) {
+      const existing = this.tabs.find(t => t.filePath === file.filePath) ??
+        this.tabs.find(t => file.fileIdentity && t.fileIdentity === file.fileIdentity);
       if (existing) {
-        if (!this.isDirty(existing) && existing.content !== f.content &&
-            (!isNativeApp() || protectedContent.get(existing) === existing.content)) {
-          existing.content = f.content;
-          existing.savedContent = f.content;
-          this.backups.status(existing).firstEdit = true;
-        }
         this.activeTabId = existing.id;
+        if (existing.filePath !== file.filePath) {
+          window.clearTimeout(this.fileTimers.get(existing));
+          existing.filePath = file.filePath;
+          existing.title = file.title;
+          this.clearExternal(existing);
+          if (file.revision && file.revision === existing.revision && isDirty(existing) && this.autoSaveFiles) {
+            this.scheduleAutoSaveFile(existing);
+          }
+          this.showToast(this.t('local.moved', {path: file.filePath}));
+        }
+        if (isNativeApp()) {
+          if (file.revision) this.detectExternal(existing, { revision: file.revision });
+        } else if (!isDirty(existing)) existing.content = existing.savedContent = file.content;
       } else {
-        this.openFileTab(f);
+        this.openFileTab({ ...file, content: readBlankParagraphs(file.content) });
       }
     }
     this.loadActiveTabIntoEditor();
@@ -1208,7 +1408,7 @@ class SevenNoteApp {
     this.applyTheme(def.id);
     this.scheduleSaveSession();
     if (broadcast) {
-      nativeBridge.broadcastPrefs({ theme: def.id });
+      this.broadcastPrefs({ theme: def.id });
     }
   }
 
@@ -1277,6 +1477,8 @@ class SevenNoteApp {
     document.querySelectorAll<HTMLButtonElement>('#seg-editor-width button').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.editorWidth === this.editorWidth);
     });
+    this.elAutoReload.checked = this.autoReload;
+    this.elWatchLocal.checked = this.watchLocalFiles;
     this.elToggleAutoSave.checked = this.autoSaveFiles;
     this.elToggleDocxIndent.checked = this.docxFirstLineIndent;
     this.elToggleDocxStripColors.checked = this.docxStripColors;
@@ -1284,26 +1486,28 @@ class SevenNoteApp {
 
   // ==================== Local version snapshots ====================
 
+  private broadcastPrefs(changes: Partial<Record<keyof PersistedSession, unknown>>): void {
+    void nativeBridge.broadcastPrefs(changes).then(ok => {
+      if (ok === false) this.showToast(this.t('settings.writeFailed'));
+    });
+  }
+
   private showSSHSettings(): void {
-    renderSSHSettings(this.language, this.monitor.settings, settings => {
-      this.monitor.configure(settings);
+    renderSSHSettings(this.language, this.monitor.settings, changes => {
+      this.monitor.configure({ ...this.monitor.settings, ...changes });
       this.showSSHSettings();
       this.updateLiveWatchUI();
       this.scheduleSaveSession();
-      nativeBridge.broadcastPrefs({ ssh: settings });
+      this.broadcastPrefs({ ssh: changes });
     });
   }
 
   private showBackupSettings(): void {
-    renderBackupSettings(this.language, this.backups.settings, settings => {
-      const previous = this.backups.settings;
-      this.backups.configure(settings, this.tabs);
-      if (settings.remote && (!previous.remote || previous.backupPath !== settings.backupPath)) {
-        for (const host of this.sshHosts) if (host.connected) void this.migrateVersions(host.id);
-      }
+    renderBackupSettings(this.language, this.backups.settings, changes => {
+      this.backups.configure({ ...this.backups.settings, ...changes }, this.tabs);
       this.showBackupSettings();
       this.scheduleSaveSession();
-      nativeBridge.broadcastPrefs({ backup: settings });
+      this.broadcastPrefs({ backup: changes });
     });
   }
 
@@ -1322,7 +1526,8 @@ class SevenNoteApp {
 
   private async openHistory(quick = false): Promise<void> {
     const tab = this.getActiveTab();
-    if (!tab || tab.awaitingRemote || this.history?.isOpen) return;
+    if (!tab || tab.awaitingRemote || this.history?.isOpen || this.closeToken || this.prompting || this.organizing || this.reloading.has(tab)) return;
+    if (tab.remote && !tab.remote.connectionId) { this.showToast(this.remoteUnavailable(tab)); return; }
     if (!isNativeApp()) {
       this.showToast(this.t('backup.desktop'));
       return;
@@ -1333,8 +1538,10 @@ class SevenNoteApp {
     this.syncActiveTabContentFromEditor();
     const key = documentKey(tab);
     const current = tab.content;
+    const settings = this.backups.settings;
     const assertCurrent = () => {
-      if (tab !== this.getActiveTab() || key !== documentKey(tab) || tab.content !== current || this.saving.has(tab)) {
+      if (tab.remote && settings !== this.backups.settings) throw Error(this.t('backup.settingsChanged'));
+      if (this.closeToken || tab !== this.getActiveTab() || key !== documentKey(tab) || tab.content !== current || this.saving.has(tab)) {
         throw new Error(this.t('backup.changed'));
       }
     };
@@ -1349,7 +1556,7 @@ class SevenNoteApp {
     if (!this.history) {
       try {
         const { VersionHistory } = await import('./versionHistory');
-        this.history ??= new VersionHistory();
+        this.history ??= new VersionHistory(() => void this.promptExternal(this.getActiveTab()));
         assertCurrent();
       } catch (error) {
         this.showToast(String(error));
@@ -1360,18 +1567,31 @@ class SevenNoteApp {
       key, title: tab.title, language: this.language, current: snapshotText(current),
       canCreate: this.backups.allowed(tab), disabledReason: this.t('backup.remoteDisabled'),
       list: async requested => {
+        assertCurrent();
         const versions = await this.backups.list(requested);
+        assertCurrent();
         if (requested === key && tab === this.getActiveTab()) {
           this.backups.status(tab).last = versions[0];
           this.updateBackupStatus(tab);
         }
         return versions;
       },
-      documents: () => this.backups.documents(key),
-      read: (requested, id) => this.backups.read(requested, id),
+      documents: async () => {
+        assertCurrent();
+        const entries = await this.backups.documents(key);
+        assertCurrent();
+        return entries;
+      },
+      read: async (requested, id) => {
+        assertCurrent();
+        const value = await this.backups.read(requested, id);
+        assertCurrent();
+        return value;
+      },
       create: async (name, note) => {
         assertCurrent();
         await this.backups.create(tab, 'manual', current, name, note);
+        assertCurrent();
       },
       restore: async (version, content) => {
         assertCurrent();
@@ -1385,9 +1605,6 @@ class SevenNoteApp {
           assertCurrent();
           window.clearTimeout(this.fileTimers.get(tab));
           tab.content = content;
-          // Both server records have been acknowledged. Closing before ⌘S
-          // is safe even though restoring is deliberately not a file write.
-          if (tab.remote) this.backups.status(tab).protectedText = content;
           tab.restorePending = true;
           tab.scrollTop = 0;
           this.sourceHistories.delete(tab);
@@ -1412,23 +1629,69 @@ class SevenNoteApp {
     });
   }
 
-  private async prepareClose(token: string): Promise<void> {
-    if (this.saveSessionTimer) window.clearTimeout(this.saveSessionTimer);
-    let success = false;
-    try {
-      this.syncActiveTabContentFromEditor();
-      const contents = this.tabs.map(tab => tab.content);
-      const saved = await this.persistSessionNow();
-      await this.backups.flush(this.tabs);
-      success = saved && !this.restoring && contents.length === this.tabs.length &&
-        this.tabs.every((tab, i) => !this.saving.has(tab) && tab.content === contents[i] &&
-          (!tab.remote || !this.isDirty(tab) || this.backups.protected(tab)));
-    } catch {
-      // The native close flow asks before discarding unprotected SSH edits.
-      success = false;
-    } finally {
-      nativeBridge.closePrepared(token, success);
+  private pendingWork(tabs: NoteTab[]) {
+    return tabs.flatMap(tab => {
+      const save = this.saving.get(tab);
+      const pending = this.mdEditor.pendingImages(tab);
+      return save ? [...pending, save] : pending;
+    });
+  }
+
+  private stopDiscardedWrites(batch: CloseBatch): void {
+    batch.stopDiscardedWrites(tab => {
+      this.discarded.add(tab);
+      window.clearTimeout(this.fileTimers.get(tab));
+    });
+  }
+
+  private applyClose(batch: CloseBatch, choice: CloseChoice) {
+    if (choice === 'discard') this.stopDiscardedWrites(batch);
+    return batch.apply(choice, () => this.tabs, this.backups,
+      tab => this.saveTab(tab, false, true), tab => this.selectTab(tab.id), this.t('backup.failed'));
+  }
+
+  private async windowClose(phase: string, token: string, choice: CloseChoice) {
+    if (phase === 'cancel') {
+      if (this.closeToken === token) {
+        if (choice === 'discard' && this.closeBatch) this.stopDiscardedWrites(this.closeBatch);
+        this.closeBatch?.cancel();
+        this.closeBatch = undefined;
+        this.closeToken = undefined;
+        this.backups.resume(this.tabs);
+        this.frozen = false;
+        document.body.inert = false;
+        this.scheduleSaveSession();
+        this.deferredLocal.clear();
+        this.checkLocalFiles();
+      }
+      return { ok: true };
     }
+    if (phase === 'inspect') {
+      if (this.closeToken || this.restoring || this.organizing || this.prompting) return { ok: false, warning: this.t('close.busy') };
+      this.closeToken = token;
+      const settings = this.backups.beginClose(this.tabs);
+      this.syncActiveTabContentFromEditor();
+      const completed = await Promise.all(this.pendingWork(this.tabs));
+      if (this.closeToken !== token || completed.includes(false) || this.pendingWork(this.tabs).length) return { ok: false };
+      this.closeBatch = new CloseBatch(token, [...this.tabs], true, settings);
+      return { ok: true, dirty: this.tabs.filter(isDirty).map(t => changedDocument(t, this.backups)), language: this.language };
+    }
+    const batch = this.closeBatch;
+    if (!batch || this.closeToken !== token || batch.token !== token || this.pendingWork(this.tabs).length) return { ok: false };
+    if (phase === 'apply') {
+      if (choice === 'save' && this.tabs.some(isDirty)) {
+        this.history?.close();
+        this.closeSettings();
+      }
+      return this.applyClose(batch, choice);
+    }
+    if (phase === 'verify' && batch.verified(this.tabs)) {
+      this.frozen = true;
+      document.body.inert = true;
+      if (this.saveSessionTimer) window.clearTimeout(this.saveSessionTimer);
+      return { ok: true, session: this.sessionSnapshot() };
+    }
+    return { ok: false };
   }
 
   // ==================== Settings Center ====================
@@ -1450,6 +1713,7 @@ class SevenNoteApp {
     this.settingsOpen = false;
     this.elSettingsOverlay.classList.add('hidden');
     this.elBtnSettings.classList.remove('active');
+    void this.promptExternal(this.getActiveTab());
     this.focusEditor();
   }
 
@@ -1520,6 +1784,11 @@ class SevenNoteApp {
   }
 
   private applyHistory(action: 'undo' | 'redo'): void {
+    const focused = document.activeElement;
+    if (focused !== this.elSourceEditor && focused?.matches('input, textarea')) {
+      document.execCommand(action);
+      return;
+    }
     if (this.viewMode === 'render') {
       this.mdEditor.editor.commands[action]();
     } else if (this.sourceHistories.get(this.getActiveTab())?.move(action, this.elSourceEditor)) {
@@ -1591,11 +1860,12 @@ class SevenNoteApp {
   }
 
   private renderTabs(): void {
+    this.registerFiles();
     this.elTabsStrip.innerHTML = '';
     for (let i = 0; i < this.tabs.length; i++) {
       const tab = this.tabs[i];
       const isActive = tab.id === this.activeTabId;
-      const dirty = this.isDirty(tab);
+      const dirty = isDirty(tab);
 
       const el = document.createElement('div');
       el.className = `tab-item${isActive ? ' active' : ''}`;
@@ -1614,12 +1884,14 @@ class SevenNoteApp {
         const phase = this.monitor.phase(hostId);
         const badge = el.querySelector<HTMLElement>('.tab-remote-badge')!;
         badge.textContent = hostAlias;
-        badge.title = this.connectionLabel(hostId);
-        if (phase !== 'online') {
+        const blocked = phase === 'online' && !tab.remote.connectionId;
+        badge.title = blocked ? this.t('ssh.blocked') : this.connectionLabel(hostId);
+        if (phase !== 'online' || blocked) {
           badge.classList.add(phase === 'connecting' ? 'connecting' : 'offline');
           badge.textContent = (phase === 'connecting' ? '… ' : '⊘ ') + hostAlias;
         }
-        if (this.external.has(tab)) {
+      }
+      if (this.external.has(tab)) {
           const button = document.createElement('button');
           button.type = 'button';
           button.className = 'tab-change ' + (dirty ? 'conflict' : 'external');
@@ -1630,10 +1902,10 @@ class SevenNoteApp {
           button.onclick = e => {
             e.stopPropagation();
             this.selectTab(tab.id);
-            void this.promptExternal(tab, true);
+            if (tab.remote && !tab.remote.connectionId) this.showToast(this.remoteUnavailable(tab));
+            else void this.promptExternal(tab, true);
           };
-          badge.after(button);
-        }
+          el.querySelector('.tab-title')!.before(button);
       }
       el.querySelector('.tab-title')!.textContent = tab.title;
 
@@ -1755,7 +2027,9 @@ class SevenNoteApp {
     this.elCtxCloseOthers.disabled = !canMulti;
 
     const menuW = 172;
-    const menuH = 148;
+    const tab = this.tabs.find(t => t.id === tabId);
+    this.elOrganize.disabled = !tab?.filePath || !!tab.remote;
+    const menuH = 182;
     const x = Math.min(clientX, window.innerWidth - menuW - 8);
     const y = Math.min(clientY, window.innerHeight - menuH - 8);
     this.elTabContextMenu.style.left = `${Math.max(8, x)}px`;
@@ -1927,7 +2201,7 @@ class SevenNoteApp {
   private updateStatusBar(): void {
     const tab = this.getActiveTab();
     if (!tab) return;
-    const dirty = this.isDirty(tab);
+    const dirty = isDirty(tab);
     this.updateBackupStatus(tab);
 
     this.elStatusDot.classList.toggle('saved', !dirty && !tab.isDraft);
@@ -1935,9 +2209,10 @@ class SevenNoteApp {
       this.elStatusPath.textContent = dirty
         ? `SSH · ${tab.remote.hostAlias}:${tab.remote.remotePath} · ${this.t('status.unsaved')}`
         : `SSH · ${tab.remote.hostAlias}:${tab.remote.remotePath} · ${this.t('status.saved')}`;
-      if (this.monitor.phase(tab.remote.hostId) !== 'online' || tab.awaitingRemote) {
+      if (!tab.remote.connectionId || tab.awaitingRemote) {
         this.elStatusDot.classList.remove('saved');
-        this.elStatusPath.textContent = 'SSH · ' + tab.remote.hostAlias + ' · ' + this.connectionLabel(tab.remote.hostId)
+        this.elStatusPath.textContent = 'SSH · ' + tab.remote.hostAlias + ' · ' +
+          (this.monitor.phase(tab.remote.hostId) === 'online' && !tab.remote.connectionId ? this.t('ssh.blocked') : this.connectionLabel(tab.remote.hostId))
           + (dirty ? ' · ' + this.t('status.unsaved') : '');
       }
     } else if (tab.filePath) {
@@ -1999,12 +2274,10 @@ class SevenNoteApp {
       this.toggleExportPopover();
     });
     document.getElementById('btn-export-docx')!.addEventListener('click', () => {
-      this.toggleExportPopover(false);
-      void this.exportActiveTabDocx();
+      void this.exportActiveTab('docx');
     });
     document.getElementById('btn-export-pdf-opt')!.addEventListener('click', () => {
-      this.toggleExportPopover(false);
-      void this.exportActiveTabPdf();
+      void this.exportActiveTab('pdf');
     });
     this.elBtnFormatPainter.addEventListener('mousedown', (e) => e.preventDefault());
     this.elBtnFormatPainter.addEventListener('click', (e) => this.handleFormatPainterButtonClick(e));
@@ -2081,7 +2354,7 @@ class SevenNoteApp {
         this.language = val;
         this.applyLanguage();
         this.scheduleSaveSession();
-        nativeBridge.broadcastPrefs({ language: val });
+        this.broadcastPrefs({ language: val });
       });
     });
 
@@ -2092,7 +2365,7 @@ class SevenNoteApp {
         this.fontSize = val;
         this.applyTypographySettings();
         this.scheduleSaveSession();
-        nativeBridge.broadcastPrefs({ fontSize: val });
+        this.broadcastPrefs({ fontSize: val });
       });
     });
 
@@ -2103,7 +2376,7 @@ class SevenNoteApp {
         this.editorWidth = val;
         this.applyTypographySettings();
         this.scheduleSaveSession();
-        nativeBridge.broadcastPrefs({ editorWidth: val });
+        this.broadcastPrefs({ editorWidth: val });
       });
     });
 
@@ -2111,25 +2384,43 @@ class SevenNoteApp {
       this.toggleFormatBar(this.elToggleFormatBar.checked);
     });
 
+    for (const toggle of [this.elAutoReload, this.elWatchLocal]) {
+      toggle.addEventListener('change', () => {
+        this.autoReload = this.elAutoReload.checked;
+        this.watchLocalFiles = this.elWatchLocal.checked;
+        this.registerFiles();
+        this.checkLocalFiles();
+        this.scheduleSaveSession();
+        this.broadcastPrefs(toggle === this.elAutoReload ? { autoReload: this.autoReload } : { watchLocalFiles: this.watchLocalFiles });
+      });
+    }
     this.elToggleAutoSave.addEventListener('change', () => {
       this.autoSaveFiles = this.elToggleAutoSave.checked;
       this.scheduleSaveSession();
-      nativeBridge.broadcastPrefs({ autoSaveFiles: this.autoSaveFiles });
+      this.broadcastPrefs({ autoSaveFiles: this.autoSaveFiles });
     });
 
     this.elToggleDocxIndent.addEventListener('change', () => {
       this.docxFirstLineIndent = this.elToggleDocxIndent.checked;
       this.scheduleSaveSession();
-      nativeBridge.broadcastPrefs({ docxFirstLineIndent: this.docxFirstLineIndent });
+      this.broadcastPrefs({ docxFirstLineIndent: this.docxFirstLineIndent });
     });
 
     this.elToggleDocxStripColors.addEventListener('change', () => {
       this.docxStripColors = this.elToggleDocxStripColors.checked;
       this.scheduleSaveSession();
-      nativeBridge.broadcastPrefs({ docxStripColors: this.docxStripColors });
+      this.broadcastPrefs({ docxStripColors: this.docxStripColors });
     });
 
     // Tab context menu actions
+    this.elOrganize.addEventListener('click', () => {
+      const id = this.contextMenuTabId;
+      this.closeTabContextMenu();
+      if (id) {
+        this.selectTab(id);
+        void this.organizeImages();
+      }
+    });
     this.elCtxDetachTab.addEventListener('click', () => {
       const id = this.contextMenuTabId;
       this.closeTabContextMenu();
@@ -2345,7 +2636,7 @@ class SevenNoteApp {
 
     // Global keyboard shortcuts (also works in browser preview; native app menu routes to same actions)
     window.addEventListener('keydown', (e) => {
-      if (this.prompting) return;
+      if (this.prompting || this.organizing || this.closeToken) return;
       if (this.history?.isOpen) return;
       const mod = e.metaKey || e.ctrlKey;
       if (e.key === 'Escape') {
@@ -2440,10 +2731,10 @@ class SevenNoteApp {
         void this.saveActiveTab(e.shiftKey);
       } else if (e.altKey && !e.shiftKey && (e.code === 'KeyE' || key === 'e')) {
         e.preventDefault();
-        void this.exportActiveTabDocx();
+        void this.exportActiveTab('docx');
       } else if (key === 'e' && e.shiftKey) {
         e.preventDefault();
-        void this.exportActiveTabPdf();
+        void this.exportActiveTab('pdf');
       } else if (key === 'o' && !e.shiftKey) {
         e.preventDefault();
         void this.openFileDialog();
@@ -2509,9 +2800,16 @@ class SevenNoteApp {
   }
 
   private async refreshSshHosts(): Promise<void> {
-    this.sshHosts = await nativeBridge.sshListHosts();
-    for (const host of this.sshHosts) {
-      if (host.connected && this.monitor.phase(host.id) !== 'connecting') this.monitor.set(host.id, 'online');
+    const request = ++this.hostsRequest;
+    const unchanged = this.monitor.trackConnections();
+    const hosts = await nativeBridge.sshListHosts();
+    if (this.hostsRequest !== request || this.frozen) return;
+    const fresh = hosts.filter(host => unchanged(host.id));
+    this.sshHosts = [...fresh, ...this.sshHosts.filter(host => !unchanged(host.id))];
+    for (const host of fresh) {
+      const phase = this.monitor.phase(host.id);
+      if (host.connected && phase !== 'connecting') this.monitor.set(host.id, 'online', 0, host);
+      else if (!host.connected && phase === 'online') this.monitor.verify(host.id);
     }
     this.renderSshHostBar();
     this.renderSshPins();
@@ -2567,10 +2865,14 @@ class SevenNoteApp {
 
     for (const host of this.sshHosts) {
       const row = document.createElement('div');
+      const phase = this.monitor.phase(host.id);
+      const online = phase === 'online';
+      const current = () => row.isConnected && this.sshPopoverOpen && this.sshHosts.includes(host) &&
+        this.monitor.phase(host.id) === phase;
       row.className = `ssh-host-row${host.id === this.activeSshHostId ? ' active' : ''}`;
 
       const led = document.createElement('span');
-      led.className = `ssh-led${host.connected ? ' connected' : ''}`;
+      led.className = `ssh-led${online ? ' connected' : ''}`;
       row.appendChild(led);
 
       const meta = document.createElement('div');
@@ -2589,32 +2891,41 @@ class SevenNoteApp {
       const badges = document.createElement('div');
       badges.className = 'ssh-host-actions';
       const tag = document.createElement('span');
-      tag.className = `ssh-host-tag${host.connected ? ' connected' : ''}`;
-      tag.textContent = this.monitor.phase(host.id) === 'stopped'
+      tag.className = `ssh-host-tag${online ? ' connected' : ''}`;
+      tag.textContent = phase === 'stopped'
         ? (host.source === 'ssh_config' ? 'config' : 'custom') : this.connectionLabel(host.id);
       badges.appendChild(tag);
 
-      if (host.connected) {
+      if (online) {
         const disc = document.createElement('button');
         disc.type = 'button';
         disc.className = 'ssh-row-btn';
-        disc.title = '断开连接';
+        disc.title = this.language === 'en' ? 'Disconnect' : '断开连接';
         disc.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
         disc.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (!current()) return;
+          void this.toggleSshHostPopover(false);
           void this.disconnectSshHost(host);
         });
         badges.appendChild(disc);
-      } else if (host.source === 'custom') {
+      } else if (phase !== 'connecting' && !host.connected && host.source === 'custom') {
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'ssh-row-btn';
-        del.title = '删除主机';
-        del.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+        del.title = this.language === 'en' ? 'Delete host' : '删除主机';
+        del.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>';
         del.addEventListener('click', async (e) => {
           e.stopPropagation();
-          this.monitor.set(host.id, 'stopped');
+          if (!current()) return;
+          del.disabled = true;
           const res = await nativeBridge.sshRemoveHost(host.id);
+          if (!res.ok) {
+            this.showToast(this.language === 'en' ? 'Could not delete host. Check its connection and try again.' : '未能删除主机，请核对连接状态后重试');
+            await this.refreshSshHosts();
+            return;
+          }
+          this.monitor.set(host.id, 'stopped');
           if (res.hosts) this.sshHosts = res.hosts;
           if (this.activeSshHostId === host.id) {
             this.activeSshHostId = null;
@@ -2656,14 +2967,12 @@ class SevenNoteApp {
     const host = this.sshHosts.find((h) => h.id === hostId);
     const alias = host?.alias || hostId;
     if (hostId !== this.activeSshHostId) {
-      this.directoryRequest++;
       this.activeSshDir = '~';
-      this.sshEntries = [];
-      this.elSshPathBar.classList.add('hidden');
-      this.elSshPinsRow.classList.add('hidden');
-      this.elBtnSshRefresh.classList.remove('spinning');
-      this.renderSshTree();
+      this.directoryIdentity = undefined;
     }
+    const attempt = {};
+    this.connecting.set(hostId, attempt);
+    this.hostsRequest++;
     this.activeSshHostId = hostId;
     this.monitor.set(hostId, 'connecting');
     this.elSshHostLabel.textContent = alias;
@@ -2672,8 +2981,9 @@ class SevenNoteApp {
     this.showToast(this.t('ssh.connecting', { host: alias }));
 
     const res = await nativeBridge.sshConnect({ hostId, password, saveToKeychain });
-    if (this.monitor.phase(hostId) !== 'connecting') return;
-    this.monitor.set(hostId, res.connected ? 'online' : 'stopped');
+    if (this.connecting.get(hostId) !== attempt || this.monitor.phase(hostId) !== 'connecting') return;
+    this.connecting.delete(hostId);
+    this.monitor.set(hostId, res.connected ? 'online' : 'stopped', 0, res);
     if (this.activeSshHostId !== hostId) return;
     this.elSshHostLed.classList.remove('connecting');
 
@@ -2685,28 +2995,29 @@ class SevenNoteApp {
     if (!res.connected) {
       this.elSshHostLed.classList.remove('connected');
       this.showToast(this.t('ssh.connectFail', { err: res.error || 'Unknown error' }));
-      return;
     }
+  }
 
-    await this.refreshSshHosts();
-    if (this.activeSshHostId !== hostId) return;
-    this.showToast(this.t('ssh.connectOk', { host: alias }));
-    const refreshed = this.getActiveSshHost();
-    const startDir =
-      refreshed?.defaultPath && refreshed.defaultPath !== '~'
-        ? refreshed.defaultPath
-        : res.homeDir || '~';
-    await this.loadSshDirectory(startDir);
+  private async resumeDirectory(hostId: string, channel: string): Promise<void> {
+    const request = this.directoryRequest;
+    if (this.getActiveSshHost()?.connectionId !== channel) await this.refreshSshHosts();
+    if (this.activeSshHostId !== hostId || request !== this.directoryRequest ||
+        this.monitor.connection(hostId)?.connectionId !== channel) return;
+    const host = this.getActiveSshHost();
+    const start = host?.connectionId === channel ? host.defaultPath : undefined;
+    await this.loadSshDirectory(this.activeSshDir === '~' ? start || '~' : this.activeSshDir);
   }
 
   private async loadSshDirectory(dirPath: string): Promise<void> {
     if (!this.activeSshHostId) return;
+    const channel = this.monitor.connection(this.activeSshHostId)?.connectionId;
+    if (!channel) return;
     const request = ++this.directoryRequest;
     this.elBtnSshRefresh.classList.add('spinning');
 
     const id = this.activeSshHostId;
-    const res = await nativeBridge.sshListDir(id, dirPath);
-    if (request !== this.directoryRequest) return;
+    const res = await nativeBridge.sshListDir(channel, dirPath);
+    if (request !== this.directoryRequest || channel !== this.monitor.connection(id)?.connectionId) return;
     this.elBtnSshRefresh.classList.remove('spinning');
 
     if (this.activeSshHostId !== id) return;
@@ -2741,7 +3052,8 @@ class SevenNoteApp {
 
   private renderSshPins(): void {
     const host = this.getActiveSshHost();
-    const pins = host?.pinnedDirs || [];
+    const channel = host && this.monitor.connection(host.id)?.connectionId;
+    const pins = channel && host.connectionId === channel ? host.pinnedDirs ?? [] : [];
     const isPinnedCur = pins.includes(this.activeSshDir);
     this.elBtnSshPinCur.classList.toggle('pinned', isPinnedCur);
     this.elBtnSshPinCur.title = isPinnedCur ? '取消收藏当前目录' : '收藏当前目录';
@@ -2752,6 +3064,7 @@ class SevenNoteApp {
       return;
     }
     this.elSshPinsRow.classList.remove('hidden');
+    const current = () => this.activeSshHostId === host.id && channel === this.monitor.connection(host.id)?.connectionId;
     for (const dir of pins) {
       const chip = document.createElement('div');
       chip.className = `ssh-pin-chip${dir === this.activeSshDir ? ' active' : ''}`;
@@ -2763,7 +3076,9 @@ class SevenNoteApp {
       const base = dir === '~' ? '~' : dir.split('/').filter(Boolean).pop() || '/';
       labelBtn.innerHTML = `<svg class="ssh-pin-star" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg><span></span>`;
       labelBtn.querySelector('span')!.textContent = base;
-      labelBtn.addEventListener('click', () => void this.loadSshDirectory(dir));
+      labelBtn.addEventListener('click', () => {
+        if (current()) void this.loadSshDirectory(dir);
+      });
       chip.appendChild(labelBtn);
 
       const delBtn = document.createElement('button');
@@ -2773,7 +3088,7 @@ class SevenNoteApp {
       delBtn.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        void this.togglePinSshDir(dir);
+        if (current()) void this.togglePinSshDir(dir);
       });
       chip.appendChild(delBtn);
 
@@ -2787,13 +3102,12 @@ class SevenNoteApp {
   }
 
   private async togglePinSshDir(dirPath: string): Promise<void> {
-    if (!this.activeSshHostId || !dirPath) return;
-    const res = await nativeBridge.sshTogglePin(this.activeSshHostId, dirPath);
-    if (res.ok) {
-      const host = this.getActiveSshHost();
-      if (host && res.pinnedDirs) {
-        host.pinnedDirs = res.pinnedDirs;
-      }
+    const host = this.getActiveSshHost();
+    const channel = host && this.monitor.connection(host.id)?.connectionId;
+    if (!host || !channel || !dirPath || host.connectionId !== channel) return;
+    const res = await nativeBridge.sshTogglePin(channel, dirPath);
+    if (res.ok && res.pinnedDirs && this.getActiveSshHost() === host && this.monitor.connection(host.id)?.connectionId === channel) {
+      host.pinnedDirs = res.pinnedDirs;
       this.renderSshPins();
     }
   }
@@ -2817,10 +3131,11 @@ class SevenNoteApp {
     }
 
     const activeTab = this.getActiveTab();
+    const channel = this.monitor.connection(this.activeSshHostId)?.connectionId;
     for (const entry of this.sshEntries) {
       const isActiveFile =
         !entry.isDir &&
-        activeTab?.remote?.hostId === this.activeSshHostId &&
+        activeTab?.remote?.hostId === this.activeSshHostId && !!activeTab.remote.connectionId &&
         activeTab?.remote?.remotePath === entry.path;
 
       const row = document.createElement('div');
@@ -2840,6 +3155,7 @@ class SevenNoteApp {
       row.appendChild(label);
 
       row.addEventListener('click', () => {
+        if (!this.activeSshHostId || channel !== this.monitor.connection(this.activeSshHostId)?.connectionId) return;
         if (entry.isDir) {
           void this.loadSshDirectory(entry.path);
         } else {
@@ -2855,9 +3171,11 @@ class SevenNoteApp {
     if (!hostId) return;
     const host = this.getActiveSshHost();
     const hostAlias = host?.alias || hostId;
+    const { identity, connectionId } = this.monitor.connection(hostId) ?? {};
+    if (!identity || !connectionId) return;
 
     const existing = this.tabs.find(
-      (t) => t.remote?.hostId === hostId && t.remote?.remotePath === entry.path,
+      (t) => t.remote?.hostId === hostId && t.remote.identity === identity && t.remote.remotePath === entry.path,
     );
     if (existing) {
       this.selectTab(existing.id);
@@ -2866,11 +3184,12 @@ class SevenNoteApp {
       return;
     }
 
-    const key = JSON.stringify([hostId, entry.path]);
+    const key = JSON.stringify([connectionId, entry.path]);
     if (this.opening.has(key)) return;
     this.opening.add(key);
-    const res = await nativeBridge.sshReadFile(hostId, entry.path).finally(() => this.opening.delete(key));
-    if (hostId !== this.activeSshHostId || this.history?.isOpen) return;
+    const res = await nativeBridge.sshReadFile(connectionId, entry.path).finally(() => this.opening.delete(key));
+    if (hostId !== this.activeSshHostId || this.history?.isOpen || this.closeToken ||
+        connectionId !== this.monitor.connection(hostId)?.connectionId) return;
     if (!res.ok || typeof res.content !== 'string') {
       this.monitor.verify(hostId);
       this.showToast(this.t('ssh.connectFail', { err: res.error || 'Read failed' }));
@@ -2879,7 +3198,7 @@ class SevenNoteApp {
 
     this.syncActiveTabContentFromEditor();
     const remoteRef = {
-      hostId,
+      hostId, identity, connectionId,
       hostAlias,
       remotePath: res.remotePath || entry.path,
       revision: res.revision,
@@ -2897,14 +3216,20 @@ class SevenNoteApp {
   private async saveRemoteTab(tab: NoteTab): Promise<boolean> {
     const remote = tab.remote;
     if (!remote) return false;
-    const { hostId, remotePath: path } = remote;
+    const { hostId, remotePath: path, connectionId } = remote;
+    if (!connectionId) {
+      this.showToast(this.remoteUnavailable(tab));
+      return false;
+    }
     const submitted = tab.content;
-    const same = () => tab.remote === remote && this.tabs.includes(tab) && tab.content === submitted;
+    const edit = tab.editNumber;
+    const same = () => tab.remote === remote && this.tabs.includes(tab) && tab.editNumber === edit && tab.content === submitted;
+    const content = portableText(submitted, tab.imports);
     let expected = remote.revision;
     if (!expected) {
       // A legacy session has no byte-level baseline. Establish one only if
       // the disk text still matches the original loaded in that session.
-      const baseline = await nativeBridge.sshReadFile(hostId, path);
+      const baseline = await nativeBridge.sshReadFile(connectionId, path);
       if (!same()) return false;
       if (!baseline.ok || !baseline.revision || typeof baseline.content !== 'string') {
         this.monitor.verify(hostId);
@@ -2913,18 +3238,20 @@ class SevenNoteApp {
       }
       if (readBlankParagraphs(baseline.content) === tab.savedContent) expected = baseline.revision;
     }
-    let force = false;
     while (same()) {
       const result = await nativeBridge.sshWriteFile({
-        hostId, path, content: submitted, expectedRevision: expected ?? 'unknown', force,
+        hostId: connectionId, path, content, expectedRevision: expected ?? 'unknown',
       });
+      if (tab.remote !== remote || !this.tabs.includes(tab)) return false;
       if (result.saved) {
         remote.mtime = result.mtime ?? remote.mtime;
         remote.revision = result.revision;
-        tab.savedContent = submitted;
-        tab.restorePending = false;
+        tab.savedContent = content;
+        if (submitted !== content && same()) {
+          const patched = this.syncSavedImages(tab, content, new Map());
+          if (!patched && tab === this.getActiveTab()) this.reloadKeepingPosition();
+        }
         this.clearExternal(tab);
-        this.renderChrome();
         this.showToast(this.t('ssh.savedRemote', {name: tab.title}));
         return true;
       }
@@ -2937,24 +3264,32 @@ class SevenNoteApp {
       this.external.set(tab, { revision, mtime: result.remoteMtime });
       this.renderTabs();
       if (!same() || this.prompting || this.history?.isOpen) return false;
-      this.dismissed.set(tab, revision);
       this.prompting = true;
       try {
         const backup = this.backups.allowed(tab);
         const settings = this.backups.settings;
+        const checkSettings = () => {
+          if (settings !== this.backups.settings) throw Error(this.t('backup.settingsChanged'));
+        };
         const choice = await askExternalChange({
-          title: tab.title, host: remote.hostAlias, mtime: result.remoteMtime, dirty: this.isDirty(tab),
+          title: tab.title, host: remote.hostAlias, mtime: result.remoteMtime, dirty: isDirty(tab),
           onSave: true, backup, language: this.language,
         });
-        if (!same() || choice === 'keep') return false;
-        if (settings !== this.backups.settings) throw Error(this.t('backup.changed'));
+        if (!same()) return false;
+        if (choice === 'keep') {
+          this.dismissed.set(tab, revision);
+          return false;
+        }
+        checkSettings();
         if (choice === 'reload') {
           this.selectTab(tab.id);
-          await this.reloadRemoteTab(tab, revision);
+          await this.reloadExternal(tab, revision);
           return false;
         }
         if (backup) {
-          const original = await nativeBridge.sshReadFile(hostId, path);
+          const original = await nativeBridge.sshReadFile(connectionId, path);
+          if (!same()) return false;
+          checkSettings();
           if (!original.ok || !original.revision || typeof original.content !== 'string') {
             this.monitor.verify(hostId);
             this.showToast(original.error || this.t('backup.changed'));
@@ -2965,11 +3300,12 @@ class SevenNoteApp {
             expected = 'changed-again';
             continue;
           }
+          if (snapshotText(original.content) !== original.content) throw Error(this.t('backup.remoteInline'));
           await this.backups.create(tab, 'beforeOverwrite', original.content);
+          checkSettings();
         }
         // Force is scoped to the confirmed bytes. Another update must prompt again.
         expected = revision;
-        force = true;
       } catch (error) {
         this.showToast(String(error));
         return false;
@@ -2982,13 +3318,18 @@ class SevenNoteApp {
     if (!this.activeSshHostId) return;
     const raw = window.prompt(this.t('ssh.newFilePrompt'), 'untitled.md');
     if (!raw || !raw.trim()) return;
-    const res = await nativeBridge.sshCreateFile(this.activeSshHostId, this.activeSshDir, raw.trim());
+    const id = this.activeSshHostId;
+    const channel = this.monitor.connection(id)?.connectionId;
+    if (!channel) return;
+    const res = await nativeBridge.sshCreateFile(channel, this.activeSshDir, raw.trim());
+    if (this.activeSshHostId !== id || channel !== this.monitor.connection(id)?.connectionId) return;
     if (!res.ok || !res.remotePath) {
       this.monitor.verify(this.activeSshHostId);
       this.showToast(this.t('ssh.connectFail', { err: res.error || 'Create failed' }));
       return;
     }
     await this.loadSshDirectory(this.activeSshDir);
+    if (this.activeSshHostId !== id || channel !== this.monitor.connection(id)?.connectionId) return;
     await this.openRemoteMarkdownFile({
       name: res.title || raw.trim(),
       path: res.remotePath,
@@ -3077,19 +3418,20 @@ class SevenNoteApp {
     const tab = this.getActiveTab();
     this.elBtnLiveWatch.classList.toggle('hidden', !tab?.remote);
     if (!tab?.remote) return;
-    const online = this.monitor.phase(tab.remote.hostId) === 'online';
+    const online = !!tab.remote.connectionId;
     const enabled = online && this.monitor.watches(tab);
     this.elBtnLiveWatch.classList.toggle('active', enabled);
     this.elBtnLiveWatch.setAttribute('aria-pressed', String(enabled));
     this.elLiveWatchLabel.textContent = online ? this.t(enabled ? 'ssh.liveWatchOn' : 'ssh.liveWatch')
-      : this.connectionLabel(tab.remote.hostId);
+      : this.monitor.phase(tab.remote.hostId) === 'online' ? this.t('ssh.blocked') : this.connectionLabel(tab.remote.hostId);
   }
 
   private toggleLiveWatch(): void {
     const tab = this.getActiveTab();
     if (!tab?.remote) return;
     const phase = this.monitor.phase(tab.remote.hostId);
-    if (phase === 'online') this.monitor.toggle(tab);
+    if (phase === 'online' && !tab.remote.connectionId) this.showToast(this.remoteUnavailable(tab));
+    else if (phase === 'online') this.monitor.toggle(tab);
     else if (phase !== 'connecting') void this.connectToSshHost(tab.remote.hostId);
     this.updateLiveWatchUI();
   }
@@ -3104,20 +3446,47 @@ class SevenNoteApp {
     }
   }
 
-  private async migrateVersions(id: string): Promise<void> {
-    if (!this.backups.settings.remote) return;
-    try {
-      const count = await this.backups.migrate(id);
-      if (count) this.showToast(this.language === 'en' ? `Migrated ${count} versions` : `已迁移并核验 ${count} 个版本`);
-    } catch (error) {
-      this.monitor.verify(id);
-      this.showToast(`${this.t('backup.failed')} · ${error}`);
-    }
+  private remoteUnavailable(tab: NoteTab): string {
+    const remote = tab.remote!;
+    return this.monitor.phase(remote.hostId) === 'online' || !remote.identity
+      ? this.t('ssh.identityChanged') : this.t('ssh.disconnected', {host: remote.hostAlias});
   }
 
   private connectionChanged(id: string, phase: ReturnType<RemoteMonitor['phase']>, restored: boolean): void {
     const host = this.sshHosts.find(h => h.id === id);
-    if (host) host.connected = phase === 'online';
+    const binding = this.monitor.connection(id);
+    // Host metadata (including bookmarks) stays tied to the channel that supplied it.
+    if (host) host.connected = !!binding;
+    let changed = false;
+    if (this.activeSshHostId === id) {
+      if (binding) {
+        changed = !!this.directoryIdentity && this.directoryIdentity !== binding.identity;
+        if (this.directoryIdentity !== binding.identity) this.activeSshDir = '~';
+        this.directoryIdentity = binding.identity;
+      }
+      this.directoryRequest++;
+      this.sshEntries = [];
+      this.elSshPathBar.classList.add('hidden');
+      this.elSshCurPath.textContent = this.elSshCurPath.title = '';
+      this.elBtnSshRefresh.classList.remove('spinning');
+      this.renderSshPins();
+      this.renderSshTree();
+    }
+    for (const tab of this.tabs) {
+      const remote = tab.remote;
+      if (!remote || remote.hostId !== id) continue;
+      const safe = binding && remote.identity && remote.identity === binding.identity;
+      // Replacing the reference invalidates every outstanding tab callback.
+      tab.remote = { ...remote, connectionId: safe ? binding.connectionId : undefined };
+      this.backups.connectionChanged(tab);
+      this.clearExternal(tab);
+      if (binding && !safe) this.external.set(tab, { error: this.t('ssh.identityChanged') });
+      if (tab === this.getActiveTab()) {
+        this.mdEditor.setRemoteHost(tab.remote.connectionId ?? 'offline');
+        if (this.viewMode === 'render') this.mdEditor.refreshImageLocations();
+        if (binding && !safe) changed = true;
+      }
+    }
     this.renderSshHostBar();
     if (this.sshPopoverOpen) this.renderSshHostPopover();
     this.renderTabs();
@@ -3126,11 +3495,11 @@ class SevenNoteApp {
       this.showToast(this.t('ssh.disconnected', { host: host?.alias || id }));
     }
     if (phase !== 'online') return;
-    if (restored) {
-      this.showToast(this.t('ssh.connectOk', { host: host?.alias || id }));
-      if (this.activeSshHostId === id) void this.loadSshDirectory(this.activeSshDir);
+    if (changed) this.showToast(this.t('ssh.identityChanged'));
+    else if (restored || id === this.activeSshHostId) this.showToast(this.t('ssh.connectOk', { host: host?.alias || id }));
+    if (id === this.activeSshHostId && binding?.connectionId) {
+      void this.resumeDirectory(id, binding.connectionId);
     }
-    void this.migrateVersions(id);
     void this.resumeHostTabs(id);
   }
 
@@ -3140,7 +3509,7 @@ class SevenNoteApp {
     const tabs = this.tabs.filter(t => t.remote?.hostId === id).sort((a, b) => Number(b === current) - Number(a === current));
     for (const tab of tabs) {
       if (this.monitor.phase(id) !== 'online') return;
-      if (!this.tabs.includes(tab) || !tab.remote) continue;
+      if (!this.tabs.includes(tab) || !tab.remote?.connectionId) continue;
       if (tab.awaitingRemote || !tab.remote.revision) await this.resumeRemote(tab);
       else await this.backups.retry(tab).catch(() => {});
     }
@@ -3150,11 +3519,15 @@ class SevenNoteApp {
   // to be saved over the server file. Older sessions may still have unsaved edits.
   private async resumeRemote(tab: NoteTab): Promise<void> {
     const remote = tab.remote;
-    if (!remote || this.loadingRemote.has(tab)) return;
+    if (!remote || this.loadingRemote.has(tab) || this.closeToken) return;
+    if (!remote.connectionId) {
+      if (this.getActiveTab() === tab) this.showToast(this.remoteUnavailable(tab));
+      return;
+    }
     this.loadingRemote.add(tab);
     try {
-      const res = await nativeBridge.sshReadFile(remote.hostId, remote.remotePath);
-      if (!this.tabs.includes(tab) || tab.remote !== remote || this.monitor.phase(remote.hostId) !== 'online') return;
+      const res = await nativeBridge.sshReadFile(remote.connectionId, remote.remotePath);
+      if (this.closeToken || !this.tabs.includes(tab) || tab.remote !== remote || this.monitor.phase(remote.hostId) !== 'online') return;
       if (!res.ok || typeof res.content !== 'string' || !res.revision) {
         this.monitor.verify(remote.hostId);
         this.showToast(res.error || this.t('backup.changed'));
@@ -3177,17 +3550,51 @@ class SevenNoteApp {
     } finally { this.loadingRemote.delete(tab); }
   }
 
+  private registerFiles(force = false): void {
+    if (!isNativeApp()) return;
+    const paths = [...new Set(this.tabs.flatMap(t => t.filePath ? [t.filePath] : []))].sort();
+    const next = JSON.stringify([paths, this.watchLocalFiles]);
+    if (next !== this.watched || (force && this.watchLocalFiles)) {
+      this.watched = next;
+      void nativeBridge.watchLocalFiles(paths, this.watchLocalFiles);
+    }
+  }
+
+  private checkLocalFiles(paths?: string[]): void {
+    if (!isNativeApp() || !this.watchLocalFiles) return;
+    for (const tab of this.tabs) {
+      const path = tab.filePath;
+      if (!path || tab.remote || (paths && !paths.includes(path)) || this.saving.has(tab) || tab.revision === 'missing') continue;
+      if (this.frozen) { this.deferredLocal.add(path); continue; }
+      const seq = (this.localChecks.get(tab) ?? 0) + 1;
+      this.localChecks.set(tab, seq);
+      const revision = tab.revision;
+      const read = revision ? nativeBridge.readFileStatus(path) : nativeBridge.readFile(path);
+      void read.then(disk => {
+        if (seq !== this.localChecks.get(tab) || !this.watchLocalFiles || !this.tabs.includes(tab) ||
+            tab.filePath !== path || this.saving.has(tab) || revision !== tab.revision) return;
+        if (this.frozen) { this.deferredLocal.add(path); return; }
+        if (disk?.revision && ((!revision && 'content' in disk && typeof disk.content === 'string' && tab.savedContent === readBlankParagraphs(disk.content)) || revision === disk.revision)) {
+          tab.revision = disk.revision;
+          tab.fileIdentity = disk.fileIdentity;
+        }
+        this.detectExternal(tab, disk ? { revision: disk.revision, fileIdentity: disk.fileIdentity } : { error: this.t('local.unavailable') });
+      });
+    }
+  }
+
   private clearExternal(tab: NoteTab): void {
     this.external.delete(tab);
     this.dismissed.delete(tab);
   }
 
-  private detectExternal(tab: NoteTab, status: RemoteStatus): void {
-    if (!tab.remote || this.saving.has(tab) || tab.awaitingRemote || (this.loadingRemote.has(tab) && tab.remote.revision)) return;
+  private detectExternal(tab: NoteTab, status: RemoteStatus & {fileIdentity?: string}): void {
+    if (this.frozen || this.saving.has(tab) || tab.awaitingRemote || (this.loadingRemote.has(tab) && tab.remote?.revision)) return;
     const previous = this.external.get(tab);
-    if (status.revision && status.revision === tab.remote.revision) {
+    if (status.revision && status.revision === (tab.remote?.revision ?? tab.revision)) {
       if (previous) {
         this.clearExternal(tab);
+        if (isDirty(tab) && tab.filePath && this.autoSaveFiles && !tab.restorePending) this.scheduleAutoSaveFile(tab);
         this.renderTabs();
       }
       return;
@@ -3204,75 +3611,119 @@ class SevenNoteApp {
 
   private async promptExternal(tab: NoteTab, again = false): Promise<void> {
     const change = this.external.get(tab);
-    if (!change || !tab.remote || this.getActiveTab() !== tab || this.prompting || this.history?.isOpen ||
+    if (!change || this.closeToken || this.organizing || this.reloading.has(tab) ||
+        this.mdEditor.pendingImages(tab).length || this.getActiveTab() !== tab || this.prompting || this.history?.isOpen ||
         this.settingsOpen || this.sshModalMode !== 'none' || this.restoring || this.saving.has(tab) ||
-        this.monitor.phase(tab.remote.hostId) !== 'online') return;
+        (tab.remote && !tab.remote.connectionId)) return;
     if (!change.revision) {
       if (again && change.error) this.showToast(change.error);
       return;
     }
     if (!again && this.dismissed.get(tab) === change.revision) return;
-    this.dismissed.set(tab, change.revision);
-    this.prompting = true;
+    const edit = tab.editNumber;
     const text = tab.content;
     const settings = this.backups.settings;
+    const automatic = !again && this.autoReload && !isDirty(tab);
+    if (!automatic) this.prompting = true;
     try {
-      const answer = await askExternalChange({
-        title: tab.title, host: tab.remote.hostAlias, mtime: change.mtime, dirty: this.isDirty(tab),
-        onSave: false, backup: this.backups.allowed(tab), language: this.language,
+      const answer = automatic ? 'reload' : await askExternalChange({
+        title: tab.title, host: tab.remote?.hostAlias ?? tab.filePath ?? '', local: !tab.remote,
+        mtime: change.mtime, dirty: isDirty(tab), onSave: false, backup: this.backups.allowed(tab), language: this.language,
       });
-      if (answer === 'reload' && tab === this.getActiveTab() && text === tab.content) {
-        if (settings !== this.backups.settings) throw Error(this.t('backup.changed'));
-        await this.reloadRemoteTab(tab, change.revision);
+      if (answer === 'keep' && change === this.external.get(tab)) this.dismissed.set(tab, change.revision);
+      if (answer === 'reload' && tab === this.getActiveTab() && text === tab.content && tab.editNumber === edit) {
+        if (settings !== this.backups.settings || change !== this.external.get(tab)) throw Error(this.t('backup.changed'));
+        await this.reloadExternal(tab, change.revision, automatic);
       }
     } catch (error) {
       this.showToast(String(error));
-    } finally { this.prompting = false; }
+    } finally {
+      if (!automatic) this.prompting = false;
+      if (this.external.get(tab) !== change) void this.promptExternal(tab);
+    }
   }
 
-  private async reloadRemoteTab(tab: NoteTab, expected: string): Promise<void> {
-    const remote = tab.remote;
-    if (!remote || this.restoring || this.history?.isOpen) return;
-    const previous = tab.content;
-    const settings = this.backups.settings;
-    const same = () => this.backups.settings === settings && tab === this.getActiveTab() && tab.remote === remote && tab.content === previous;
-    const res = await nativeBridge.sshReadFile(remote.hostId, remote.remotePath);
-    if (!same()) return;
-    if (!res.ok || typeof res.content !== 'string' || !res.revision) {
-      this.monitor.verify(remote.hostId);
-      this.showToast(res.error || this.t('backup.changed'));
-      return;
-    }
-    if (res.revision !== expected) {
-      this.external.set(tab, res);
-      this.dismissed.delete(tab);
-      this.showToast(this.t('backup.changed'));
-      return;
-    }
-    if (previous !== res.content && this.backups.allowed(tab) && (this.isDirty(tab) || this.backups.settings.auto)) {
-      if (this.isDirty(tab) && snapshotText(previous) !== previous) throw Error(this.t('backup.remoteInline'));
-      await this.backups.create(tab, 'beforeReload', previous);
-    }
-    if (!same() || this.external.get(tab)?.revision !== expected) return;
+  private reloadKeepingPosition(): void {
     const scroll = this.elEditorScroll.scrollTop;
     const pos = this.viewMode === 'source' ? this.elSourceEditor.selectionStart : this.mdEditor.editor.state.selection.from;
-    this.backups.status(tab).firstEdit = true;
-    this.backups.status(tab).changed = false;
-    this.backups.stop(tab);
-    tab.content = tab.savedContent = readBlankParagraphs(res.content);
-    remote.mtime = res.mtime ?? remote.mtime;
-    remote.revision = res.revision;
-    tab.restorePending = false;
-    this.clearExternal(tab);
-    this.sourceHistories.delete(tab);
+    const tab = this.getActiveTab();
+    const restored = this.sourceHistories.get(tab)?.text === tab.content;
     this.loadActiveTabIntoEditor();
-    if (this.viewMode === 'source') this.elSourceEditor.setSelectionRange(pos, pos);
-    else this.mdEditor.editor.commands.setTextSelection(Math.min(pos, this.mdEditor.editor.state.doc.content.size - 1));
-    this.elEditorScroll.scrollTop = scroll;
-    tab.scrollTop = scroll;
-    this.renderChrome();
-    this.scheduleSaveSession();
-    this.showToast(this.t('ssh.remoteSynced'));
+    if (this.viewMode === 'render') {
+      this.mdEditor.editor.commands.setTextSelection(Math.min(pos, this.mdEditor.editor.state.doc.content.size - 1));
+    } else if (!restored) this.elSourceEditor.setSelectionRange(pos, pos);
+    this.elEditorScroll.scrollTop = tab.scrollTop = scroll;
+  }
+
+  private async reloadExternal(tab: NoteTab, expected: string, automatic = false): Promise<void> {
+    const remote = tab.remote;
+    const path = tab.filePath;
+    if (this.reloading.has(tab) || this.restoring || this.history?.isOpen || this.organizing ||
+        (remote ? !remote.connectionId : !path)) return;
+    const previous = tab.content, edit = tab.editNumber, settings = this.backups.settings;
+    const same = () => (!this.closeToken || this.saving.has(tab)) && this.backups.settings === settings && tab === this.getActiveTab() &&
+      tab.filePath === path && tab.remote === remote && tab.content === previous && tab.editNumber === edit &&
+      !this.restoring && !this.history?.isOpen && !this.mdEditor.pendingImages(tab).length &&
+      (!automatic || this.autoReload && !isDirty(tab));
+    if (!same()) return;
+    const reload = async () => {
+      const read = async () => {
+        if (!remote) return nativeBridge.readFile(path!);
+        const file = await nativeBridge.sshReadFile(remote.connectionId!, remote.remotePath);
+        if (!file.ok || typeof file.content !== 'string') {
+          this.monitor.verify(remote.hostId);
+          throw Error(file.error || this.t('backup.changed'));
+        }
+        return { ...file, content: file.content };
+      };
+      const file = await read();
+      if (!same()) return;
+      if (!file?.revision) throw Error(this.t('local.unavailable'));
+      if (file.revision !== expected) {
+        this.external.set(tab, { revision: file.revision });
+        this.dismissed.delete(tab);
+        throw Error(this.t('backup.changed'));
+      }
+      if (previous !== file.content && this.backups.allowed(tab) && (isDirty(tab) || settings.auto)) {
+        if (isDirty(tab) && snapshotText(previous) !== previous) throw Error(this.t(remote ? 'backup.remoteInline' : 'backup.inline'));
+        await this.backups.create(tab, 'beforeReload', previous);
+        if (!same()) return;
+        const fresh = await read();
+        if (!same()) return;
+        if (fresh?.revision !== expected) {
+          this.external.set(tab, fresh?.revision ? { revision: fresh.revision } : { error: this.t('local.unavailable') });
+          this.dismissed.delete(tab);
+          throw Error(this.t('backup.changed'));
+        }
+      }
+      if (!same() || this.external.get(tab)?.revision !== expected) return;
+      this.backups.status(tab).firstEdit = true;
+      this.backups.status(tab).changed = false;
+      this.backups.stop(tab);
+      window.clearTimeout(this.fileTimers.get(tab));
+      tab.content = tab.savedContent = readBlankParagraphs(file.content);
+      tab.imports = undefined;
+      tab.imageSourceDirectory = undefined;
+      tab.imageOrigins = undefined;
+      if (remote) {
+        remote.mtime = 'mtime' in file ? file.mtime ?? 0 : 0;
+        remote.revision = expected;
+      } else {
+        tab.revision = expected;
+        tab.fileIdentity = 'fileIdentity' in file ? file.fileIdentity : undefined;
+      }
+      tab.restorePending = false;
+      this.clearExternal(tab);
+      this.sourceHistories.delete(tab);
+      this.mdEditor.forgetTab(tab);
+      this.reloadKeepingPosition();
+      this.renderChrome();
+      this.scheduleSaveSession();
+      this.showToast(this.t('file.reloaded'));
+    };
+    const task = reload();
+    this.reloading.set(tab, {task, fileIdentity: this.external.get(tab)?.fileIdentity});
+    try { await task; } finally { this.reloading.delete(tab); }
   }
 
   // ==================== Auto-Update (GitHub Releases) ====================
@@ -3290,11 +3741,14 @@ class SevenNoteApp {
   }
 
   private async checkForUpdates(manual: boolean): Promise<void> {
+    if (this.updateDownloading || this.updateModalOpen || (!manual && this.elBtnCheckUpdates.disabled)) return;
+    const request = ++this.updateRequest;
     if (manual) {
       this.elBtnCheckUpdates.disabled = true;
       this.elBtnCheckUpdates.textContent = this.t('about.checking');
     }
     const res = await nativeBridge.checkUpdates(!manual);
+    if (request !== this.updateRequest) return;
     if (manual) {
       this.elBtnCheckUpdates.disabled = false;
       this.elBtnCheckUpdates.textContent = this.t('about.checkUpdate');
@@ -3335,6 +3789,7 @@ class SevenNoteApp {
       void nativeBridge.cancelUpdate();
       this.updateDownloading = false;
     }
+    this.pendingUpdate = null;
     this.updateModalOpen = false;
     this.elUpdateModalOverlay.classList.add('hidden');
   }
@@ -3357,13 +3812,20 @@ class SevenNoteApp {
     this.elUpdateProgressText.textContent = this.t('update.downloading', { pct: 0 });
 
     const res = await nativeBridge.installUpdate({
+      version: info.latestVersion,
       downloadUrl: info.downloadUrl,
       sha256: info.sha256,
       htmlUrl: info.htmlUrl,
     });
 
+    if (this.pendingUpdate !== info) return;
     this.updateDownloading = false;
+    if (res.cancelled) {
+      this.closeUpdateModal();
+      return;
+    }
     if (res.restarting) {
+      this.closeUpdateModal();
       this.elUpdateProgressBar.style.width = '100%';
       this.elUpdateProgressText.textContent = this.t('update.installing');
     } else if (res.openedBrowser) {
@@ -3377,18 +3839,24 @@ class SevenNoteApp {
 
   private bindNativeCommands(): void {
     window.__sevenNoteCommand = (cmd: NativeCommand) => {
-      if (this.prompting && !['prepareClose', 'flushSession', 'syncPreferences'].includes(cmd.type)) return;
+      if (cmd.type === 'localFilesChanged') {
+        if (Array.isArray(cmd.payload)) this.checkLocalFiles(cmd.payload);
+        return;
+      }
+      // Shared preference changes are safe to apply even while the UI is frozen.
+      if (this.frozen && cmd.type !== 'syncPreferences') return;
+      if ((this.prompting || this.closeToken || this.organizing) && !['flushSession', 'syncPreferences'].includes(cmd.type)) return;
       if (this.history?.isOpen) {
         if (cmd.type === 'undo' || cmd.type === 'redo') {
           if (document.activeElement?.matches('#version-prompt input, #version-prompt textarea')) document.execCommand(cmd.type);
           return;
         }
         if (cmd.type === 'openFiles') this.history.close();
-        if (this.history?.isOpen && !['flushSession', 'prepareClose', 'syncPreferences'].includes(cmd.type)) return;
+        if (this.history?.isOpen && !['flushSession', 'syncPreferences'].includes(cmd.type)) return;
       }
       switch (cmd.type) {
-        case 'prepareClose':
-          if (typeof cmd.payload === 'string') void this.prepareClose(cmd.payload);
+        case 'organizeImages':
+          void this.organizeImages();
           break;
         case 'showVersionHistory':
         case 'quickBackup':
@@ -3407,10 +3875,10 @@ class SevenNoteApp {
           void this.saveActiveTab(true);
           break;
         case 'exportPdf':
-          void this.exportActiveTabPdf();
+          void this.exportActiveTab('pdf');
           break;
         case 'exportDocx':
-          void this.exportActiveTabDocx();
+          void this.exportActiveTab('docx');
           break;
         case 'openFile':
           void this.openFileDialog();
@@ -3466,6 +3934,12 @@ class SevenNoteApp {
             if (p.theme) this.applyTheme(resolveTheme(p.theme).id);
             if (p.fontSize) this.fontSize = p.fontSize;
             if (p.editorWidth) this.editorWidth = p.editorWidth;
+            if (typeof p.autoReload === 'boolean') this.autoReload = p.autoReload;
+            if (typeof p.watchLocalFiles === 'boolean') {
+              this.watchLocalFiles = p.watchLocalFiles;
+              this.registerFiles();
+              this.checkLocalFiles();
+            }
             if (typeof p.autoSaveFiles === 'boolean') this.autoSaveFiles = p.autoSaveFiles;
             if (typeof p.docxFirstLineIndent === 'boolean') this.docxFirstLineIndent = p.docxFirstLineIndent;
             if (typeof p.docxStripColors === 'boolean') this.docxStripColors = p.docxStripColors;

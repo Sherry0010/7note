@@ -51,19 +51,34 @@ struct VersionRunner {
                     guard let entry = seeded["version"] as? [String: Any], let oldID = entry["id"] as? String,
                           (try? snapshots.handle(["op":"read", "key":legacyKey, "id":oldID])["content"] as? String) == legacy
                     else { finish("Reading or restoring a legacy backup changed its original bytes") }
-                    bridge.requestCloseFlush { ok in
+                    Task { @MainActor in
+                        var discarded = Set<String>()
+                        var prompted = 0
+                        let ok = await CloseCoordinator.run([bridge], sessions: sessions, keepWindows: true,
+                            prompt: { groups, _ in
+                                prompted += 1
+                                discarded = Set(groups[0].map(\.id))
+                                return "discard"
+                            }, notify: { message, _ in finish("Unexpected warning: \(message)") })
+                        let documents = (try? snapshots.handle(["op":"documents"])["documents"] as? [[String: Any]]) ?? []
+                        let draftKeys = documents.compactMap { $0["key"] as? String }.filter { $0.hasPrefix("draft:") }
+                        let preserved = draftKeys.contains { key in
+                            guard discarded.contains(String(key.dropFirst("draft:".count))),
+                                  let list = try? snapshots.handle(["op":"list", "key":key])["versions"] as? [[String: Any]],
+                                  list.first?["kind"] as? String == "auto",
+                                  let id = list.first?["id"] as? String else { return false }
+                            return (try? snapshots.handle(["op":"read", "key":key, "id":id])["content"] as? String) == "退出前的内容"
+                        }
                         guard ok, let saved = sessions.loadWindowSession(windowId: "test"),
                               let settings = saved["backup"] as? [String: Any], settings["minutes"] as? Int == 15,
                               let tabs = saved["tabs"] as? [[String: Any]],
-                              let draft = tabs.last, let id = draft["id"] as? String,
-                              tabs.first?["restorePending"] as? Bool == true,
-                              (try? String(contentsOf: file, encoding: .utf8)) == "# 试验记录",
-                              let list = try? snapshots.handle(["op":"list", "key":"draft:" + id])["versions"] as? [[String: Any]],
-                              list.first?["kind"] as? String == "auto",
-                              let backupID = list.first?["id"] as? String,
-                              (try? snapshots.handle(["op":"read", "key":"draft:" + id, "id":backupID])["content"] as? String) == "退出前的内容"
+                              prompted == 1, discarded.count == 3, preserved, tabs.count == 1,
+                              tabs.first?["restorePending"] == nil,
+                              tabs.first?["reopenFromDisk"] as? Bool == true,
+                              tabs.first?["content"] as? String == "# 试验记录",
+                              (try? String(contentsOf: file, encoding: .utf8)) == "# 试验记录"
                         else { finish("Close backup, session or original-file check failed") }
-                        finish("\(value) + close flush, pending restore and original file verified", true)
+                        finish("\(value) + one close prompt, backup, discarded drafts and original file verified", true)
                     }
                 }
             }

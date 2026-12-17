@@ -1,3 +1,5 @@
+import { imageReferences, portableText } from './imageReferences';
+
 // WebKit's native undo manager belongs to the page, not to the tab displayed
 // in the shared textarea. Keep source edits and their selections per document.
 interface Snapshot {
@@ -50,6 +52,41 @@ export class SourceHistory {
     this.lastEdit = now;
     this.future.length = 0;
     this.current = { text: input.value, start: input.selectionStart, end: input.selectionEnd };
+  }
+
+  replaceImages(urls: Map<string, string | undefined>, imports: string[], submitted: string, written: string): void {
+    for (const snapshot of [...this.past, this.current, ...this.future]) {
+      const { text, start, end } = snapshot;
+      if (!text.includes(';7note=')) continue;
+      // Locate references once in the full snapshot, never in a truncated Markdown prefix.
+      const pending = new Set<string>();
+      const edits = imageReferences(text, imports).flatMap(ref => {
+        if (!ref.imported) return [];
+        const path = urls.get(ref.imported);
+        if (!path) {
+          // A real image in an earlier snapshot may now be just a code example.
+          const id = ref.imported.match(/;7note=([a-f0-9]+)/i)?.[1];
+          if (id && text !== submitted) pending.add(id);
+          return [];
+        }
+        const title = ref.title ? ' "' + ref.title.replace(/["\\]/g, '\\$&') + '"' : '';
+        return [{ ...ref, replacement: ref.reference ? '(' + path + title + ')' : path }];
+      });
+      const remove = pending.size ? imports.filter(id => !pending.has(id)) : imports;
+      const prefix = (limit: number) => {
+        let output = '', last = 0;
+        for (const ref of edits) {
+          if (ref.start > limit) break;
+          output += text.slice(last, ref.start);
+          output += limit >= ref.end ? ref.replacement : ref.replacement.slice(0, limit - ref.start);
+          last = ref.end;
+        }
+        return portableText(output + text.slice(last, limit), remove);
+      };
+      snapshot.text = text === submitted ? written : prefix(text.length);
+      snapshot.start = Math.min(prefix(start).length, snapshot.text.length);
+      snapshot.end = end === start ? snapshot.start : Math.min(prefix(end).length, snapshot.text.length);
+    }
   }
 
   move(action: 'undo' | 'redo', input: HTMLTextAreaElement): boolean {

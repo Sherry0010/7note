@@ -63,17 +63,16 @@ final class AppSchemeHandler: NSObject, WKURLSchemeHandler {
 
 /// Serves local image files referenced by saved Markdown notes (`localimg://file?path=...`).
 final class LocalImageSchemeHandler: NSObject, WKURLSchemeHandler {
-    private static let imageMimeTypes: [String: String] = [
-        "png": "image/png",
-        "jpg": "image/jpeg",
-        "jpeg": "image/jpeg",
-        "gif": "image/gif",
-        "webp": "image/webp",
-        "svg": "image/svg+xml",
-        "bmp": "image/bmp",
-        "avif": "image/avif",
-        "woff2": "font/woff2",
-    ]
+    private let fontsOnly: Bool
+    private let exporting: Bool
+
+    init(fontsOnly: Bool = false, exporting: Bool = false) {
+        self.fontsOnly = fontsOnly
+        self.exporting = exporting
+    }
+
+    private let previews = DispatchQueue(label: "7note.localPreviews", qos: .userInitiated)
+    private var pending = Set<ObjectIdentifier>()
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let reqURL = urlSchemeTask.request.url,
@@ -85,24 +84,44 @@ final class LocalImageSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let fileURL = URL(fileURLWithPath: path).standardizedFileURL
         let ext = fileURL.pathExtension.lowercased()
-        guard let mime = Self.imageMimeTypes[ext],
-              let data = try? Data(contentsOf: fileURL) else {
+        if fontsOnly {
+            guard ext == "woff2", let bundle = Bundle.main.resourceURL,
+                  fileURL.deletingLastPathComponent().resolvingSymlinksInPath().path ==
+                    bundle.appendingPathComponent("web/fonts").resolvingSymlinksInPath().path else {
+                urlSchemeTask.didFailWithError(URLError(.noPermissionsToReadFile))
+                return
+            }
+        }
+        guard let mime = ext == "woff2" ? "font/woff2" : ImageAssetStore.mimeTypes[ext] else {
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-
-        let response = URLResponse(
-            url: reqURL,
-            mimeType: mime,
-            expectedContentLength: data.count,
-            textEncodingName: nil
-        )
-        urlSchemeTask.didReceive(response)
-        urlSchemeTask.didReceive(data)
-        urlSchemeTask.didFinish()
+        let id = ObjectIdentifier(urlSchemeTask)
+        pending.insert(id)
+        previews.async {
+            let convert = ["image/tiff", "image/heic", "image/heif"].contains(mime)
+            let data = (try? Data(contentsOf: fileURL)).flatMap { bytes -> Data? in
+                if self.exporting && !convert && ext != "woff2" && !ImageAssetStore.isValidForExport(bytes) { return nil }
+                return convert ? ImageAssetStore.previewPNG(bytes) : bytes
+            }
+            DispatchQueue.main.async {
+                guard self.pending.contains(id) else { return }
+                defer { self.pending.remove(id) }
+                guard let data else {
+                    urlSchemeTask.didFailWithError(URLError(.cannotDecodeContentData))
+                    return
+                }
+                urlSchemeTask.didReceive(URLResponse(url: reqURL, mimeType: convert ? "image/png" : mime,
+                                                     expectedContentLength: data.count, textEncodingName: nil))
+                if self.pending.contains(id) { urlSchemeTask.didReceive(data) }
+                if self.pending.contains(id) { urlSchemeTask.didFinish() }
+            }
+        }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        pending.remove(ObjectIdentifier(urlSchemeTask))
+    }
 }
 
 /// Bridges JS actions in WKWebView to native macOS panels, filesystem, and window controls.
@@ -112,37 +131,49 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     weak var window: NSWindow?
     var onReady: (() -> Void)?
     var onThemeChanged: ((String, String, String) -> Void)?
-    var onDetachTab: (([String: Any]) -> Void)?
+    var onDetachTab: (([String: Any]) -> Bool)?
     var onRequestNewWindow: (() -> Void)?
     var onRequestCloseWindow: (() -> Void)?
     var onPreferencesUpdated: (([String: Any]) -> Void)?
     var getWindowCount: (() -> Int)?
 
-    private let initialSessionOverride: [String: Any]?
+    private var initialSessionOverride: [String: Any]?
     private let sessions: SessionStore
     private let versions: VersionStore
+    private let remoteVersions: RemoteVersionStore
+    private let localFiles = LocalFileWatch()
     private static let defaultDirKey = "defaultNotesDir"
     private static let defaultPdfDirKey = "defaultPdfDir"
     private static let defaultDocxDirKey = "defaultDocxDir"
     // All windows use the same index. Do not block WebKit on SQLite or snapshot I/O.
     private static let versionQueue = DispatchQueue(label: "7note.versions", qos: .utility)
-    private var pendingFlushes: [String: (Bool) -> Void] = [:]
+    private static let remoteVersionQueue = DispatchQueue(label: "7note.remoteVersions", qos: .utility)
+    // A successful close commits the final session in one batch. Ignore any
+    // delayed timers or beforeunload messages that would resurrect a draft.
+    var sessionClosed = false
 
-    func requestCloseFlush(_ completion: @escaping (Bool) -> Void) {
-        let token = UUID().uuidString
-        pendingFlushes[token] = completion
-        sendCommand(type: "prepareClose", payload: token)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-            self?.pendingFlushes.removeValue(forKey: token)?(false)
+    @MainActor
+    func closeStep(_ phase: String, token: String, choice: String = "cancel") async throws -> [String: Any] {
+        guard let webView else { throw CocoaError(.userCancelled) }
+        let value: Any? = try await withCheckedThrowingContinuation { continuation in
+            webView.callAsyncJavaScript(
+                // JSON strips undefined optional fields before the WebKit bridge.
+                "return JSON.parse(JSON.stringify(await window.__sevenNoteClose(phase, token, choice)))",
+                arguments: ["phase": phase, "token": token, "choice": choice], in: nil, in: .page
+            ) { continuation.resume(with: $0) }
         }
+        guard let reply = value as? [String: Any], reply["ok"] is Bool else { throw CocoaError(.coderInvalidValue) }
+        return reply
     }
 
     init(windowId: String, initialSessionOverride: [String: Any]? = nil,
-         sessions: SessionStore = .shared, versions: VersionStore = .shared) {
+         sessions: SessionStore = .shared, versions: VersionStore = .shared,
+         remoteVersions: RemoteVersionStore = RemoteVersionStore()) {
         self.windowId = windowId
         self.initialSessionOverride = initialSessionOverride
         self.sessions = sessions
         self.versions = versions
+        self.remoteVersions = remoteVersions
         super.init()
     }
 
@@ -161,6 +192,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
         case "loadSession":
             if let override = initialSessionOverride {
+                initialSessionOverride = nil
                 var merged = sessions.loadPreferences()
                 for (k, v) in override { merged[k] = v }
                 merged["windowId"] = windowId
@@ -178,27 +210,25 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             }
 
         case "saveSession":
-            let saved = (payload as? [String: Any]).map {
+            let saved = !sessionClosed && ((payload as? [String: Any]).map {
                 sessions.saveWindowSession(windowId: windowId, payload: $0)
-            } ?? false
+            } ?? false)
             reply(callbackId, result: saved)
-
-        case "closePrepared":
-            reply(callbackId, result: true)
-            if let data = payload as? [String: Any], let token = data["token"] as? String {
-                pendingFlushes.removeValue(forKey: token)?(data["success"] as? Bool ?? false)
-            }
 
         case "versions":
             guard let request = payload as? [String: Any] else {
                 reply(callbackId, result: nil, error: "无效的版本请求")
                 return
             }
-            Self.versionQueue.async {
+            let key = request["key"] as? String ?? ""
+            let remote = key.hasPrefix("ssh:")
+            let queue = remote ? Self.remoteVersionQueue : Self.versionQueue
+            queue.async {
                 do {
-                    let result: [String: Any]
-                    if (request["key"] as? String)?.hasPrefix("ssh:") == true {
-                        result = try RemoteVersionStore().handle(request, legacy: self.versions)
+                    if remote {
+                        let result = try self.remoteVersions.handle(request)
+                        self.reply(callbackId, result: result, sshChannel: RemoteVersionStore.reference(for: key)?.channel,
+                                   rejectIfDisconnected: true)
                     } else {
                         guard (request["newKey"] as? String)?.hasPrefix("ssh:") != true else {
                             self.reply(callbackId, result: nil, error: "不能将本地版本关联到 SSH 文档")
@@ -206,19 +236,16 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                         }
                         var local = request
                         local["preserveLegacySSH"] = true
-                        result = try self.versions.handle(local)
+                        self.reply(callbackId, result: try self.versions.handle(local))
                     }
-                    self.reply(callbackId, result: result)
                 } catch {
                     self.reply(callbackId, result: nil, error: error.localizedDescription)
                 }
             }
 
         case "detachTab":
-            if let dict = payload as? [String: Any] {
-                onDetachTab?(dict)
-            }
-            reply(callbackId, result: true)
+            let moved = !sessionClosed && ((payload as? [String: Any]).flatMap { onDetachTab?($0) } ?? false)
+            reply(callbackId, result: moved)
 
         case "newWindow":
             onRequestNewWindow?()
@@ -232,10 +259,15 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             reply(callbackId, result: getWindowCount?() ?? 1)
 
         case "broadcastPrefs":
-            if let dict = payload as? [String: Any] {
-                onPreferencesUpdated?(dict)
+            guard !sessionClosed, let changes = payload as? [String: Any], !changes.isEmpty,
+                  changes.keys.allSatisfy(SessionStore.sharedKeys.contains),
+                  JSONSerialization.isValidJSONObject(changes) else {
+                reply(callbackId, result: false)
+                return
             }
-            reply(callbackId, result: true)
+            let update = sessions.savePreferences(changes)
+            onPreferencesUpdated?(update.values)
+            reply(callbackId, result: update.saved)
 
         case "openFileDialog":
             presentOpenPanel { files in
@@ -243,52 +275,103 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             }
 
         case "readFile":
-            if let dict = payload as? [String: Any],
-               let path = dict["filePath"] as? String,
-               let fileObj = Self.readMarkdownFile(at: URL(fileURLWithPath: path)) {
-                reply(callbackId, result: fileObj)
+            if let request = payload as? [String: Any], let path = request["filePath"] as? String, path.hasPrefix("/") {
+                LocalFileStore.queue.async {
+                    let url = URL(fileURLWithPath: path)
+                    if request["revisionOnly"] as? Bool == true {
+                        guard let stamp = try? LocalFileStamp.at(url), let bytes = try? stamp.read(url) else {
+                            self.reply(callbackId, result: nil)
+                            return
+                        }
+                        self.reply(callbackId, result: ["revision": LocalFileStore.digest(bytes), "fileIdentity": stamp.identity])
+                    } else {
+                        self.reply(callbackId, result: Self.readMarkdownFile(at: url))
+                    }
+                }
             } else {
                 reply(callbackId, result: NSNull())
             }
 
+        case "watchLocalFiles":
+            if let request = payload as? [String: Any], let paths = request["paths"] as? [String] {
+                localFiles.onChange = { [weak self] changes in
+                    self?.sendCommand(type: "localFilesChanged", payload: changes)
+                }
+                localFiles.update(paths.filter { $0.hasPrefix("/") }, enabled: request["enabled"] as? Bool != false)
+            }
+            reply(callbackId, result: true)
+
+        case "chooseImageDirectory":
+            let path = (payload as? [String: Any])?["directory"] as? String ?? ""
+            var start = path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
+            while let current = start, !FileManager.default.fileExists(atPath: current.path) {
+                start = current.path == "/" ? nil : current.deletingLastPathComponent()
+            }
+            presentDirectoryPicker(title: "选择图片目录", message: "选择或新建存放图片的目录",
+                                   key: nil, existing: start) { url in
+                self.reply(callbackId, result: url.map { ["path": $0.path] } ?? [:])
+            }
+
+        case "inspectImages":
+            let request = payload as? [String: Any] ?? [:]
+            LocalFileStore.queue.async {
+                self.reply(callbackId, result: ImageAssetStore.inspect(request))
+            }
+
         case "saveFile":
-            guard let dict = payload as? [String: Any],
-                  let content = dict["content"] as? String else {
+            guard let request = payload as? [String: Any], request["content"] is String else {
                 reply(callbackId, result: ["saved": false])
                 return
             }
-            let filePath = dict["filePath"] as? String
-            let suggestedName = (dict["suggestedName"] as? String) ?? "未命名.md"
-            let forceSaveAs = (dict["forceSaveAs"] as? Bool) ?? false
-
-            if let path = filePath, !path.isEmpty, !forceSaveAs {
-                let targetURL = URL(fileURLWithPath: path)
-                let result = Self.writeSmartMarkdown(
-                    content: content,
-                    targetURL: targetURL,
-                    previousFileURL: targetURL,
-                    removeOldSingleFileIfUpgraded: true
-                )
-                reply(callbackId, result: result)
+            let submit: (URL, Bool) -> Void = { url, selected in
+                LocalFileStore.queue.async {
+                    var move: ImageAssetStore?
+                    let result = LocalFileStore.save(request, to: url, selectedInPanel: selected, onMove: { move = $0 }) { options in
+                        guard let backup = options["backup"] as? [String: Any],
+                              let content = backup["content"] as? String, let name = backup["name"] as? String,
+                              let limits = backup["limits"] as? [String: Any]
+                        else { throw LocalFileError("缺少整理前版本信息") }
+                        try Self.versionQueue.sync {
+                            _ = try self.versions.handle([
+                                "op": "create", "key": "local:" + url.path, "title": url.lastPathComponent,
+                                "content": content, "name": name, "limits": limits, "kind": "manual",
+                                "beforeOrganize": true, "preserveLegacySSH": true
+                            ])
+                        }
+                    }
+                    if let move {
+                        self.verifyMovedImages(move, at: url, saved: result, callbackId: callbackId)
+                    } else {
+                        self.reply(callbackId, result: result)
+                    }
+                }
+            }
+            if let path = request["filePath"] as? String, path.hasPrefix("/"), request["forceSaveAs"] as? Bool != true {
+                submit(URL(fileURLWithPath: path), false)
             } else {
                 ensureDefaultDirectory { defaultDir in
-                    self.presentSavePanel(
-                        directoryURL: defaultDir,
-                        suggestedName: suggestedName,
-                        content: content,
-                        previousFileURL: filePath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                    ) { result in
-                        self.reply(callbackId, result: result)
+                    guard let defaultDir else { self.reply(callbackId, result: ["saved": false]); return }
+                    self.presentSavePanel(directoryURL: defaultDir, suggestedName: request["suggestedName"] as? String ?? "未命名.md") { url in
+                        guard let url else { self.reply(callbackId, result: ["saved": false]); return }
+                        submit(url, true)
                     }
                 }
             }
 
         case "confirmCloseUnsaved":
-            let title = (payload as? [String: Any])?["title"] as? String ?? "未命名草稿"
-            let backup = (payload as? [String: Any])?["backup"] as? Bool ?? false
-            presentCloseAlert(title: title, backup: backup) { choice in
-                self.reply(callbackId, result: choice)
+            guard let request = payload as? [String: Any],
+                  let docs = CloseCoordinator.documents(request), !docs.isEmpty else {
+                reply(callbackId, result: "cancel")
+                return
             }
+            let language = request["language"] as? String ?? "zh"
+            reply(callbackId, result: CloseCoordinator.confirm([docs], language: language))
+
+        case "reportCloseWarning":
+            if let request = payload as? [String: Any], let warning = request["warning"] as? String {
+                CloseCoordinator.report(warning, language: request["language"] as? String ?? "zh")
+            }
+            reply(callbackId, result: true)
 
         case "startWindowDrag":
             if let event = NSApp.currentEvent, let win = window {
@@ -327,7 +410,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             let suggestedName = (dict["suggestedName"] as? String) ?? "未命名.pdf"
             let accentColor = (dict["accentColor"] as? String) ?? "#4B2546"
             ensureDefaultPdfDirectory { pdfDir in
-                self.presentExportPdfPanel(directoryURL: pdfDir, suggestedName: suggestedName, html: html, accentColor: accentColor) { result in
+                self.presentExportPdfPanel(directoryURL: pdfDir, suggestedName: suggestedName, html: html,
+                                           accentColor: accentColor, remoteHostId: dict["remoteHostId"] as? String) { result in
                     self.reply(callbackId, result: result)
                 }
             }
@@ -425,9 +509,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         case "sshRemoveHost":
             if let id = (payload as? [String: Any])?["hostId"] as? String {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    SSHManager.shared.removeCustomHost(id: id)
+                    let removed = SSHManager.shared.removeCustomHost(id: id)
                     let hosts = SSHManager.shared.listHosts()
-                    DispatchQueue.main.async { self.reply(callbackId, result: ["ok": true, "hosts": hosts]) }
+                    self.reply(callbackId, result: ["ok": removed, "hosts": hosts])
                 }
             } else {
                 reply(callbackId, result: ["ok": false])
@@ -438,8 +522,11 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                let hostId = dict["hostId"] as? String,
                let dirPath = dict["dirPath"] as? String {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let pins = SSHManager.shared.togglePinnedDir(hostId: hostId, dirPath: dirPath)
-                    DispatchQueue.main.async { self.reply(callbackId, result: ["ok": true, "pinnedDirs": pins]) }
+                    guard let pins = SSHManager.shared.togglePinnedDir(hostId: hostId, dirPath: dirPath) else {
+                        self.reply(callbackId, result: ["ok": false])
+                        return
+                    }
+                    self.reply(callbackId, result: ["ok": true, "pinnedDirs": pins], sshChannel: hostId)
                 }
             } else {
                 reply(callbackId, result: ["ok": false])
@@ -453,7 +540,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = SSHManager.shared.connect(hostId: hostId, password: password,
                                                         saveToKeychain: saveToKeychain, automatic: automatic)
-                    DispatchQueue.main.async { self.reply(callbackId, result: res) }
+                    self.reply(callbackId, result: res, sshChannel: res["connectionId"] as? String)
                 }
             } else {
                 reply(callbackId, result: ["connected": false, "error": "缺少主机 ID"])
@@ -472,7 +559,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         case "sshHealth":
             if let hostId = (payload as? [String: Any])?["hostId"] as? String {
                 DispatchQueue.global(qos: .utility).async {
-                    self.reply(callbackId, result: SSHManager.shared.health(hostId: hostId))
+                    let res = SSHManager.shared.health(hostId: hostId)
+                    self.reply(callbackId, result: res, sshChannel: res["connectionId"] as? String)
                 }
             } else {
                 reply(callbackId, result: ["connected": false, "error": "缺少主机 ID"])
@@ -483,7 +571,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 let paths = dict["paths"] as? [String] ?? []
                 let images = dict["images"] as? [String] ?? []
                 DispatchQueue.global(qos: .utility).async {
-                    self.reply(callbackId, result: SSHManager.shared.checkFiles(hostId: hostId, paths: paths, images: images))
+                    let res = SSHManager.shared.checkFiles(hostId: hostId, paths: paths, images: images)
+                    self.reply(callbackId, result: res, sshChannel: hostId)
                 }
             } else {
                 reply(callbackId, result: ["ok": false, "error": "缺少主机 ID"])
@@ -495,7 +584,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 let path = (dict["path"] as? String) ?? "~"
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = SSHManager.shared.listDirectory(hostId: hostId, remotePath: path)
-                    DispatchQueue.main.async { self.reply(callbackId, result: res) }
+                    self.reply(callbackId, result: res, sshChannel: hostId)
                 }
             } else {
                 reply(callbackId, result: ["ok": false, "error": "参数不完整"])
@@ -507,42 +596,26 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                let path = dict["path"] as? String {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = SSHManager.shared.readRemoteFile(hostId: hostId, remotePath: path)
-                    DispatchQueue.main.async { self.reply(callbackId, result: res) }
+                    self.reply(callbackId, result: res, sshChannel: hostId)
                 }
             } else {
                 reply(callbackId, result: ["ok": false, "error": "参数不完整"])
-            }
-
-        case "sshStatFile":
-            if let dict = payload as? [String: Any],
-               let hostId = dict["hostId"] as? String,
-               let path = dict["path"] as? String {
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let res = SSHManager.shared.statRemoteFile(hostId: hostId, remotePath: path)
-                    DispatchQueue.main.async { self.reply(callbackId, result: res) }
-                }
-            } else {
-                reply(callbackId, result: ["ok": false])
             }
 
         case "sshWriteFile":
             if let dict = payload as? [String: Any],
                let hostId = dict["hostId"] as? String,
                let path = dict["path"] as? String,
-               let content = dict["content"] as? String {
-                let expectedMtime = dict["expectedMtime"] as? Int
-                let force = (dict["force"] as? Bool) ?? false
-                let expectedRevision = dict["expectedRevision"] as? String
+               let content = dict["content"] as? String,
+               let expectedRevision = dict["expectedRevision"] as? String {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = SSHManager.shared.writeRemoteFile(
                         hostId: hostId,
                         remotePath: path,
                         content: content,
-                        expectedMtime: expectedMtime,
-                        force: force,
                         expectedRevision: expectedRevision
                     )
-                    DispatchQueue.main.async { self.reply(callbackId, result: res) }
+                    self.reply(callbackId, result: res, sshChannel: hostId)
                 }
             } else {
                 reply(callbackId, result: ["saved": false, "error": "参数不完整"])
@@ -555,7 +628,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                let fileName = dict["fileName"] as? String {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = SSHManager.shared.createRemoteFile(hostId: hostId, dirPath: dirPath, fileName: fileName)
-                    DispatchQueue.main.async { self.reply(callbackId, result: res) }
+                    self.reply(callbackId, result: res, sshChannel: hostId)
                 }
             } else {
                 reply(callbackId, result: ["ok": false, "error": "参数不完整"])
@@ -585,8 +658,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 let sha256 = dict["sha256"] as? String
                 let htmlUrl = dict["htmlUrl"] as? String
                 UpdateManager.shared.downloadAndInstall(
+                    owner: windowId,
                     downloadURLString: downloadUrl,
                     expectedSha256: sha256,
+                    expectedVersion: dict["version"] as? String,
                     htmlURLString: htmlUrl,
                     onProgress: { [weak self] ratio in
                         self?.sendCommand(type: "updateProgress", payload: ratio)
@@ -602,7 +677,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             }
 
         case "cancelUpdate":
-            UpdateManager.shared.cancelDownload()
+            UpdateManager.shared.cancelDownload(owner: windowId)
             reply(callbackId, result: ["ok": true])
 
         default:
@@ -643,14 +718,14 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     private func presentDirectoryPicker(
         title: String,
         message: String,
-        key: String,
+        key: String?,
         existing: URL?,
         completion: ((URL?) -> Void)?
     ) {
         let panel = NSOpenPanel()
         panel.title = title
         panel.message = message
-        panel.prompt = "设为默认目录"
+        panel.prompt = key == nil ? "选择" : "设为默认目录"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -664,7 +739,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 completion?(nil)
                 return
             }
-            UserDefaults.standard.set(url.path, forKey: key)
+            if let key { UserDefaults.standard.set(url.path, forKey: key) }
             completion?(url)
         }
 
@@ -690,179 +765,48 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     }
 
     static func readMarkdownFile(at url: URL) -> [String: Any]? {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        return [
-            "filePath": url.path,
-            "title": url.lastPathComponent,
-            "content": content,
-        ]
+        try? LocalFileStore.read(url)
     }
 
-    // MARK: - Smart Save (Single .md vs Folder with assets/)
-
-    /// Saves pure-text notes as a single `.md` file; notes with images as `<Name>/<Name>.md` + `<Name>/assets/image-N.<ext>`.
-    private static func writeSmartMarkdown(
-        content: String,
-        targetURL: URL,
-        previousFileURL: URL?,
-        removeOldSingleFileIfUpgraded: Bool
-    ) -> [String: Any] {
-        let fm = FileManager.default
-        let dataImageMatches = findDataImageMatches(in: content)
-        let localImageMatches = findRelativeLocalImagePaths(in: content)
-        let hasImages = !dataImageMatches.isEmpty || !localImageMatches.isEmpty
-
-        let finalMdURL: URL
-        var upgradedFromSingleFile = false
-
-        if hasImages {
-            let stem = targetURL.deletingPathExtension().lastPathComponent
-            let parentDir = targetURL.deletingLastPathComponent()
-            if parentDir.lastPathComponent == stem {
-                finalMdURL = targetURL
-            } else {
-                let bundleDir = parentDir.appendingPathComponent(stem, isDirectory: true)
-                try? fm.createDirectory(at: bundleDir, withIntermediateDirectories: true)
-                finalMdURL = bundleDir.appendingPathComponent("\(stem).md")
-                upgradedFromSingleFile = (previousFileURL?.standardizedFileURL == targetURL.standardizedFileURL)
-            }
-        } else {
-            finalMdURL = targetURL
-        }
-
-        var updatedContent = content
-
-        if hasImages {
-            let noteDir = finalMdURL.deletingLastPathComponent()
-            let assetsDir = noteDir.appendingPathComponent("assets", isDirectory: true)
-            try? fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
-
-            // 1. Copy existing relative local images when saving to a new location (Save As or single->folder upgrade)
-            if let prevDir = previousFileURL?.deletingLastPathComponent().standardizedFileURL,
-               prevDir != noteDir.standardizedFileURL,
-               !localImageMatches.isEmpty {
-                var copiedMap: [String: String] = [:]
-                for relPath in localImageMatches {
-                    if copiedMap[relPath] != nil { continue }
-                    let srcURL = prevDir.appendingPathComponent(relPath).standardizedFileURL
-                    guard fm.fileExists(atPath: srcURL.path) else { continue }
-                    let fileName = srcURL.lastPathComponent
-                    var destURL = assetsDir.appendingPathComponent(fileName)
-                    if fm.fileExists(atPath: destURL.path) {
-                        destURL = nextAvailableAssetURL(in: assetsDir, ext: srcURL.pathExtension.isEmpty ? "png" : srcURL.pathExtension)
-                    }
-                    try? fm.copyItem(at: srcURL, to: destURL)
-                    copiedMap[relPath] = "./assets/\(destURL.lastPathComponent)"
-                }
-                for (oldRel, newRel) in copiedMap {
-                    updatedContent = updatedContent.replacingOccurrences(of: oldRel, with: newRel)
-                }
-            }
-
-            // 2. Extract embedded data:image/...;base64,... blobs into assets/image-N.<ext>
-            if !dataImageMatches.isEmpty {
-                var extractedCache: [String: String] = [:]
-                for match in dataImageMatches {
-                    if extractedCache[match.fullURI] != nil { continue }
-                    guard let imgData = Data(base64Encoded: match.base64, options: .ignoreUnknownCharacters) else {
-                        continue
-                    }
-                    let ext = fileExtension(forImageSubtype: match.subtype)
-                    let destURL = nextAvailableAssetURL(in: assetsDir, ext: ext)
-                    do {
-                        try imgData.write(to: destURL, options: .atomic)
-                        extractedCache[match.fullURI] = "./assets/\(destURL.lastPathComponent)"
-                    } catch {
-                        continue
-                    }
-                }
-                for (uri, relPath) in extractedCache {
-                    updatedContent = updatedContent.replacingOccurrences(of: uri, with: relPath)
-                }
+    // Interactive opens report failures together. Background reads never show a panel.
+    static func openMarkdownFiles(_ urls: [URL], report: ([String], Bool) -> Bool = confirmOpenTargets) -> [[String: Any]] {
+        var files = [[String: Any]]()
+        var failures = [String]()
+        var targets = [URL]()
+        func read(_ url: URL) {
+            do {
+                guard let file = try LocalFileStore.read(url) else { throw LocalFileError("文件不存在") }
+                files.append(file)
+            } catch {
+                failures.append("\(url.path)\n\(error.localizedDescription)")
             }
         }
-
-        do {
-            try updatedContent.write(to: finalMdURL, atomically: true, encoding: .utf8)
-            if removeOldSingleFileIfUpgraded,
-               upgradedFromSingleFile,
-               let prev = previousFileURL,
-               prev.standardizedFileURL != finalMdURL.standardizedFileURL {
-                try? fm.removeItem(at: prev)
-            }
-            return [
-                "saved": true,
-                "filePath": finalMdURL.path,
-                "title": finalMdURL.lastPathComponent,
-                "content": updatedContent,
-            ]
-        } catch {
-            return ["saved": false]
-        }
-    }
-
-    private struct DataImageMatch {
-        let fullURI: String
-        let subtype: String
-        let base64: String
-    }
-
-    private static func findDataImageMatches(in text: String) -> [DataImageMatch] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"data:image/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)"#,
-            options: []
-        ) else { return [] }
-        let ns = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        return matches.map { m in
-            DataImageMatch(
-                fullURI: ns.substring(with: m.range(at: 0)),
-                subtype: ns.substring(with: m.range(at: 1)).lowercased(),
-                base64: ns.substring(with: m.range(at: 2))
-            )
-        }
-    }
-
-    private static func findRelativeLocalImagePaths(in text: String) -> [String] {
-        var found: [String] = []
-        let patterns = [
-            #"!\[[^\]]*\]\(([^)\s"]+)"#,
-            #"<img\b[^>]*\bsrc=["']([^"']+)["']"#,
-        ]
-        let ns = text as NSString
-        for pat in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
-            for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let raw = ns.substring(with: m.range(at: 1))
-                let lower = raw.lowercased()
-                if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("data:") || lower.hasPrefix("blob:") || raw.hasPrefix("/") {
+        for url in urls {
+            if let stamp = try? LocalFileStamp.at(url), stamp.mode & S_IFMT == S_IFLNK {
+                let target = url.resolvingSymlinksInPath()
+                if (try? LocalFileStamp.at(target))?.regular == true {
+                    failures.append("符号链接 · \(url.path)\n→ \(target.path)")
+                    targets.append(target)
                     continue
                 }
-                found.append(raw)
             }
+            read(url)
         }
-        return found
+        if !failures.isEmpty, report(failures, !targets.isEmpty), !targets.isEmpty {
+            failures.removeAll()
+            targets.forEach(read)
+            if !failures.isEmpty { _ = report(failures, false) }
+        }
+        return files
     }
 
-    private static func fileExtension(forImageSubtype subtype: String) -> String {
-        switch subtype {
-        case "jpeg", "jpg": return "jpg"
-        case "svg+xml": return "svg"
-        case "png", "gif", "webp", "bmp", "avif": return subtype
-        default: return "png"
-        }
-    }
-
-    private static func nextAvailableAssetURL(in assetsDir: URL, ext: String) -> URL {
-        let fm = FileManager.default
-        var idx = 1
-        while true {
-            let candidate = assetsDir.appendingPathComponent("image-\(idx).\(ext)")
-            if !fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-            idx += 1
-        }
+    private static func confirmOpenTargets(_ failures: [String], _ hasTargets: Bool) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = hasTargets ? "无法直接打开符号链接，是否打开指向的真实文件？" : "部分文件无法打开"
+        alert.informativeText = failures.joined(separator: "\n\n")
+        alert.addButton(withTitle: hasTargets ? "取消" : "好")
+        if hasTargets { alert.addButton(withTitle: "打开真实文件") }
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     // MARK: - Native Panels & Default Directory Helpers
@@ -940,7 +884,32 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         chooseDefaultDocxDirectory(completion: completion)
     }
 
-    private func reply(_ callbackId: String, result: Any?, error: String? = nil) {
+    // Re-parse the committed Markdown before unlinking any originals. Never hold
+    // the local writer queue while waiting for WebKit.
+    private func verifyMovedImages(_ assets: ImageAssetStore, at url: URL, saved: [String: Any], callbackId: String) {
+        DispatchQueue.main.async {
+            self.webView?.callAsyncJavaScript(
+                "return window.__sevenNoteCheckImages(text, paths)",
+                arguments: ["text": saved["content"] as? String ?? "", "paths": assets.imagePaths], in: nil, in: .page
+            ) { result in
+                let verified = (try? result.get() as? Bool) == true
+                LocalFileStore.queue.async {
+                    var response = saved
+                    let current = try? LocalFileStore.read(url)
+                    let unchanged = current?["revision"] as? String == saved["revision"] as? String &&
+                        current?["fileIdentity"] as? String == saved["fileIdentity"] as? String
+                    let warning = verified && unchanged ? assets.finishMoves() : "无法核对已保存的图片引用，已保留原图"
+                    if let warning {
+                        response["warning"] = [saved["warning"] as? String, warning].compactMap { $0 }.joined(separator: "\n")
+                    }
+                    self.reply(callbackId, result: response)
+                }
+            }
+        }
+    }
+
+    private func reply(_ callbackId: String, result: Any?, error: String? = nil,
+                       sshChannel: String? = nil, rejectIfDisconnected: Bool = false) {
         let resultJSON: String
         if let result = result, !(result is NSNull) {
             if let data = try? JSONSerialization.data(withJSONObject: [result]),
@@ -966,12 +935,24 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
         let js = "window.__sevenNoteReceive && window.__sevenNoteReceive(\"\(callbackId)\", \(resultJSON), \(errJSON));"
         DispatchQueue.main.async {
+            // Another window can reconnect between the SSH response and JS dispatch.
+            if let sshChannel, !SSHManager.shared.isCurrent(sshChannel) {
+                let message = "SSH 连接已失效，请重新连接并确认服务器身份"
+                if rejectIfDisconnected {
+                    self.reply(callbackId, result: nil, error: message)
+                } else {
+                    self.reply(callbackId, result: ["ok": false, "connected": false, "saved": false,
+                                                     "disconnected": true, "error": message])
+                }
+                return
+            }
             self.webView?.evaluateJavaScript(js)
         }
     }
 
     private func presentOpenPanel(completion: @escaping ([[String: Any]]) -> Void) {
         let panel = NSOpenPanel()
+        panel.resolvesAliases = false
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.allowedContentTypes = Self.markdownContentTypes()
@@ -984,8 +965,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 completion([])
                 return
             }
-            let files = panel.urls.compactMap { Self.readMarkdownFile(at: $0) }
-            completion(files)
+            completion(Self.openMarkdownFiles(panel.urls))
         }
 
         if let win = window {
@@ -995,35 +975,15 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private func presentSavePanel(
-        directoryURL: URL?,
-        suggestedName: String,
-        content: String,
-        previousFileURL: URL?,
-        completion: @escaping ([String: Any]) -> Void
-    ) {
+    private func presentSavePanel(directoryURL: URL, suggestedName: String, completion: @escaping (URL?) -> Void) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedName
-        panel.allowedContentTypes = Self.markdownContentTypes()
+        if let markdown = UTType(filenameExtension: "md") { panel.allowedContentTypes = [markdown] }
         panel.canCreateDirectories = true
-        if let dir = directoryURL {
-            panel.directoryURL = dir
-        }
-
+        panel.directoryURL = directoryURL
         let handler: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else {
-                completion(["saved": false])
-                return
-            }
-            let res = Self.writeSmartMarkdown(
-                content: content,
-                targetURL: url,
-                previousFileURL: previousFileURL,
-                removeOldSingleFileIfUpgraded: false
-            )
-            completion(res)
+            completion(response == .OK ? panel.url : nil)
         }
-
         if let win = window {
             panel.beginSheetModal(for: win, completionHandler: handler)
         } else {
@@ -1036,6 +996,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         suggestedName: String,
         html: String,
         accentColor: String,
+        remoteHostId: String?,
         completion: @escaping ([String: Any]) -> Void
     ) {
         let panel = NSSavePanel()
@@ -1054,7 +1015,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 completion(["exported": false])
                 return
             }
-            PdfExporter.export(html: html, accentColor: accentColor, to: destURL) { success, error in
+            PdfExporter.export(html: html, accentColor: accentColor, remoteHostId: remoteHostId, to: destURL) { success, error in
                 if success {
                     completion(["exported": true, "filePath": destURL.path, "title": destURL.lastPathComponent])
                 } else {
@@ -1095,11 +1056,14 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 completion(["exported": false])
                 return
             }
-            do {
-                try DocxExporter.export(docJSON: docJSON, baseDir: baseDir, options: options, to: destURL)
-                completion(["exported": true, "filePath": destURL.path, "title": destURL.lastPathComponent])
-            } catch {
-                completion(["exported": false, "error": error.localizedDescription])
+            let destination = Result { try ExportDestination(destURL) }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try DocxExporter.export(docJSON: docJSON, baseDir: baseDir, options: options, to: destination.get())
+                    completion(["exported": true, "filePath": destURL.path, "title": destURL.lastPathComponent])
+                } catch {
+                    completion(["exported": false, "error": error.localizedDescription])
+                }
             }
         }
 
@@ -1107,32 +1071,6 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             panel.beginSheetModal(for: win, completionHandler: handler)
         } else {
             handler(panel.runModal())
-        }
-    }
-
-    private func presentCloseAlert(title: String, backup: Bool, completion: @escaping (String) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = "是否保存对「\(title)」的更改？"
-        alert.informativeText = backup
-            ? "选择「不保存」不会写回原文件。版本历史会保留文字和图片链接，不保留内嵌图片。"
-            : "如果不保存，当前标签页未写入文件的内容可能会丢失。"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "不保存")
-        alert.addButton(withTitle: "取消")
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { resp in
-            switch resp {
-            case .alertFirstButtonReturn: completion("save")
-            case .alertSecondButtonReturn: completion("discard")
-            default: completion("cancel")
-            }
-        }
-
-        if let win = window {
-            alert.beginSheetModal(for: win, completionHandler: handleResponse)
-        } else {
-            handleResponse(alert.runModal())
         }
     }
 

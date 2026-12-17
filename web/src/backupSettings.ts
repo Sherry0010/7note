@@ -3,7 +3,7 @@ import type { AppLanguage } from './types';
 import { bindSettingsControls, settingsControl } from './settingsControls';
 
 export function renderBackupSettings(
-  language: AppLanguage, settings: BackupSettings, update: (settings: BackupSettings) => void,
+  language: AppLanguage, settings: BackupSettings, update: (change: Partial<BackupSettings>) => void,
 ): void {
   const pane = document.getElementById('backup-settings')!;
   const t = (zh: string, en: string) => language === 'en' ? en : zh;
@@ -54,6 +54,6 @@ export function renderBackupSettings(
       path.value = settings.backupPath;
       return;
     }
-    update({ ...settings, backupPath });
+    update({ backupPath });
   };
 }

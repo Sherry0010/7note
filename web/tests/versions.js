@@ -111,7 +111,7 @@ $('btn-settings-close').click();
 edit('退出前的内容');
 
 // Exercise both native writes using the same rendered edit.
-cmd('openFiles', [{ filePath: path + '.blank.md', title: 'Blank.md', content: '甲乙' }]);
+cmd('openFiles', [{ filePath: path + '.blank.md', title: 'Blank.md', revision: 'missing', content: '甲乙' }]);
 cmd('toggleMode');
 const editor = document.querySelector('.ProseMirror').editor;
 editor.commands.setTextSelection(2);
@@ -128,7 +128,11 @@ close();
 cmd('toggleMode');
 cmd('closeTab');
 await check(() => document.querySelectorAll('.tab-item').length === 3 && source.value === '退出前的内容', 'return to draft');
-cmd('selectTabIndex', 0);
+// The tab bar updates before the native session commit releases the close lock.
+await check(() => {
+  cmd('selectTabIndex', 0);
+  return source.value === '恢复后继续编辑';
+}, 'select original after close commit');
 history();
 const legacy = () => versions().find(button => button.textContent.includes('旧格式'));
 await check(legacy, 'old snapshot available');

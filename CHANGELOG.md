@@ -1,5 +1,33 @@
 # 更新日志 · Changelog
 
+## 1.1.1 · 2026-12-17
+
+### 保存与图片
+
+- Markdown 原位保存。新粘贴或拖入的图片按需写入同级 `文件名.assets/`，另存为只写 Markdown。整理图片默认复制，剪切前后检查列表、引用式图片及普通链接，保留仍被当前文档链接使用的原图。
+- 关闭标签、窗口和退出时统一提示未保存的修改。退出时汇总多个窗口，备份和会话写入不影响保存确认。草稿拖到新窗口时同步更新恢复记录。
+- 修复图片引用在文末时撤销截断链接的问题。代码块会阻止文件和富文本图片插入。改进跨标签图片保存、带链接的图片、公式链接和 Markdown 转义。
+
+### 外部修改与 SSH
+
+- 本地和 SSH 共用外部修改提示，支持在没有未保存修改时自动重新载入，默认关闭。写入前复核文件变化，冲突只暂停相关文档的自动写回。
+- SSH 标签绑定已核验的服务器身份。旧 SSH 快照保留在 Mac 上，不再自动迁移。修复首次备份重试可能挤掉较新内容的问题，并改进跨窗口设置同步和关闭期间的备份目录检查。
+
+### 导出与更新
+
+- Word 导出改进嵌套数学样式、定界符、图片列表和待办勾选。Word 和 PDF 进一步检查损坏的 JPEG 和 PNG，避免并发导出覆盖同一目标。
+- 应用内更新会核对 HTTPS、SHA-256、版本、架构、主程序、资源及签名完整性。若等待退出时原应用已被替换，停止安装。新版编辑器就绪后才移除旧版，超时保留副本。
+
+### 升级提示
+
+请先保存所有修改，尤其是尚未上传的 SSH 文档，再退出旧版。快照不备份图片文件。整理图片建议先复制，确认其他文档和历史版本无需原图后再剪切。
+
+### English
+
+Save Markdown in place, organize images separately and review unsaved changes across windows before quitting. This release protects trailing image links during undo, keeps images out of code blocks and preserves links around equations. It improves SSH backup ordering and settings across windows, checks image integrity during Word and PDF export and keeps the previous app until the updated editor is ready.
+
+Save any outstanding SSH edits before upgrading. Snapshots exclude image files. Copy images first if other notes or past versions still use them.
+
 ## 1.1.0 · 2026-12-16
 
 本版面向 Apple Silicon（arm64）Mac，需要 macOS 13 或更高版本。

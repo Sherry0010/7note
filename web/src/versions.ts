@@ -1,6 +1,6 @@
 import { isNativeApp, nativeBridge } from './bridge';
 import { readBlankParagraphs } from './blankParagraphs';
-import type { NoteTab } from './types';
+import type { NoteTab, RemoteFileRef } from './types';
 
 export interface Version {
   id: string;
@@ -25,7 +25,7 @@ export const backupDefaults = {
 export type BackupSettings = typeof backupDefaults;
 
 export function documentKey(tab: NoteTab): string {
-  if (tab.remote) return 'ssh:' + encodeURIComponent(tab.remote.hostId) + ':' + tab.remote.remotePath;
+  if (tab.remote) return 'ssh:' + encodeURIComponent(tab.remote.connectionId || '') + ':' + tab.remote.remotePath;
   return tab.filePath ? 'local:' + tab.filePath : 'draft:' + tab.id;
 }
 
@@ -35,22 +35,30 @@ export function snapshotText(markdown: string): string {
     'about:blank#image-not-backed-up');
 }
 
+interface RetrySnapshot {
+  text: string;
+  remote: RemoteFileRef;
+  backupPath: string;
+  inFlight?: string;
+  before?: number;
+}
+
 interface TabBackup {
   timer?: number;
   since?: number;
   changed: boolean;
   firstEdit: boolean;
+  closing?: BackupSettings;
   last?: Version;
   error?: string;
-  initialRetry?: string;
-  autoRetry?: string;
-  protectedText?: string;
+  initialRetry?: RetrySnapshot;
+  autoRetry?: RetrySnapshot;
 }
 
 export class VersionBackups {
   settings = { ...backupDefaults };
   private readonly states = new WeakMap<NoteTab, TabBackup>();
-  private readonly pending = new Set<Promise<unknown>>();
+  private readonly pending = new Map<Promise<unknown>, {tab: NoteTab; initial: boolean}>();
 
   constructor(private readonly notify: (tab: NoteTab, error?: string) => void) {}
 
@@ -71,8 +79,11 @@ export class VersionBackups {
     return this.allowed(tab) && this.settings.auto && (!tab.isDraft || this.settings.drafts);
   }
 
-  protected(tab: NoteTab): boolean {
-    return this.status(tab).protectedText === tab.content && snapshotText(tab.content) === tab.content;
+  private automaticEvent(tab: NoteTab, event: 'onSave' | 'initial'): boolean {
+    if (!this.automatic(tab) || !this.settings[event]) return false;
+    const approved = this.status(tab).closing;
+    return !tab.remote || !approved || (approved.auto && approved.remote && approved[event] &&
+      approved.backupPath === this.settings.backupPath);
   }
 
   onClose(tab: NoteTab): boolean {
@@ -84,21 +95,22 @@ export class VersionBackups {
     this.settings = { ...backupDefaults, ...settings };
     for (const tab of tabs) {
       this.stop(tab);
+      if (tab.remote && !this.settings.initial) delete this.status(tab).initialRetry;
       if (tab.remote && oldPath !== this.settings.backupPath) {
         const state = this.status(tab);
         delete state.last;
-        delete state.protectedText;
         state.changed ||= !tab.awaitingRemote && (tab.content !== tab.savedContent || !!tab.restorePending);
       }
       this.schedule(tab);
     }
   }
 
-  private request<T>(request: Record<string, unknown>): Promise<T> {
+  private request<T>(request: Record<string, unknown>, tab?: NoteTab): Promise<T> {
     const remote = typeof request.key === 'string' && request.key.startsWith('ssh:');
+    if (remote && (request.key as string).startsWith('ssh::')) return Promise.reject(new Error('SSH 连接身份尚未确认'));
     const task = nativeBridge.versions<T>(remote ? { ...request, backupPath: this.settings.backupPath } : request);
-    if (request.op !== 'create' && request.op !== 'associate') return task;
-    this.pending.add(task);
+    if (!tab) return task;
+    this.pending.set(task, {tab, initial: request.kind === 'initial'});
     const done = () => this.pending.delete(task);
     void task.then(done, done);
     return task;
@@ -106,11 +118,6 @@ export class VersionBackups {
 
   async list(key: string): Promise<Version[]> {
     return (await this.request<{versions: Version[]}>({ op: 'list', key })).versions;
-  }
-
-  async migrate(hostId: string): Promise<number> {
-    const key = 'ssh:' + encodeURIComponent(hostId) + ':';
-    return (await this.request<{migrated: number}>({ op: 'migrate', key })).migrated;
   }
 
   async documents(key: string): Promise<VersionDocument[]> {
@@ -122,24 +129,41 @@ export class VersionBackups {
     return readBlankParagraphs(content);
   }
 
-  async create(tab: NoteTab, kind: Version['kind'], text = tab.content, name = '', note = ''): Promise<Version> {
+  async create(tab: NoteTab, kind: Version['kind'], body: string | RetrySnapshot = tab.content, name = '', note = ''): Promise<Version> {
     if (!this.allowed(tab) || tab.awaitingRemote) throw new Error('文档尚未载入或备份未启用');
+    const text = typeof body === 'string' ? body : body.text;
+    // Retrying the current edited content is a new snapshot, not a historical insertion.
+    const retry = typeof body !== 'string' && (kind === 'initial' || text !== tab.content);
     const key = documentKey(tab);
     const state = this.status(tab);
     const { days, count, mb, backupPath } = this.settings;
+    const original = state.initialRetry;
+    const previousAuto = state.autoRetry;
+    const lastAtStart = state.last;
+    const slot = kind === 'initial' ? 'initialRetry' : kind === 'auto' ? 'autoRetry' : undefined;
+    const pending = slot && state[slot];
+    if (pending) pending.inFlight = key;
+    const current = () => !slot || !pending || (pending.inFlight === key && pending === state[slot]);
     try {
-      const { version } = await this.request<{version: Version}>({
+      const { version, latest = version } = await this.request<{version: Version; latest?: Version}>({
         op: 'create', key, title: tab.title, kind, name, note,
         content: snapshotText(text), limits: { days, count, mb },
-      });
-      if (key === documentKey(tab) && (!tab.remote || backupPath === this.settings.backupPath)) {
-        state.last = version;
+        ...(retry ? {retry: true} : {}),
+        ...(pending?.before ? {before: pending.before} : {}),
+      }, tab);
+      // Use the server's timestamp so a retried original cannot displace later edits.
+      if (kind !== 'initial' && original?.backupPath === backupPath) {
+        original.before = Math.min(original.before ?? version.createdAt, version.createdAt);
+      }
+      if (kind === 'manual' && state.autoRetry?.backupPath === backupPath &&
+          (state.autoRetry === previousAuto || tab.content === text)) delete state.autoRetry;
+      if (current() && key === documentKey(tab) && (!tab.remote || backupPath === this.settings.backupPath)) {
+        if (!state.last || state.last.createdAt <= latest.createdAt) state.last = latest;
         if (kind === 'initial') delete state.initialRetry;
         if (kind === 'auto') delete state.autoRetry;
         if (state.initialRetry === undefined && state.autoRetry === undefined) state.error = undefined;
         // Only acknowledge the revision sent, never newer edits made during I/O.
         if (tab.content === text && kind !== 'initial' && kind !== 'beforeOverwrite') {
-          if (tab.remote) state.protectedText = text;
           state.changed = false;
           delete state.since;
           this.stop(tab);
@@ -148,25 +172,47 @@ export class VersionBackups {
       }
       return version;
     } catch (err) {
-      if (tab.remote && documentKey(tab) === key) {
-        if (kind === 'initial') state.initialRetry = text;
-        if (kind === 'auto') state.autoRetry = text;
-      }
+      // Report the unresolved original even if its channel went offline before the reply.
+      const interrupted = kind === 'initial' && pending && tab.remote && !tab.remote.connectionId;
+      if (!current() || (kind === 'auto' && state.last !== lastAtStart && state.last?.kind === 'manual') ||
+          (tab.remote && backupPath !== this.settings.backupPath) ||
+          (documentKey(tab) !== key && !interrupted)) throw err;
+      if (tab.remote && kind === 'auto') state.autoRetry = { text, remote: tab.remote, backupPath };
       state.error = String(err);
       this.notify(tab, state.error);
       throw err;
+    } finally {
+      if (pending?.inFlight === key) delete pending.inFlight;
     }
   }
 
   edited(tab: NoteTab, previous?: string): void {
     const state = this.status(tab);
-    if (state.firstEdit && previous !== undefined && !tab.isDraft && this.settings.initial && this.automatic(tab)) {
-      void this.create(tab, 'initial', previous).catch(() => {});
+    if (state.firstEdit && previous !== undefined && !tab.isDraft && this.automaticEvent(tab, 'initial')) {
+      // The connection can disappear before its failure reply arrives.
+      if (tab.remote) state.initialRetry = { text: previous, remote: tab.remote, backupPath: this.settings.backupPath };
+      if (!tab.remote || tab.remote.connectionId) void this.create(tab, 'initial', previous).catch(() => {});
     }
     state.firstEdit = false;
     if (!state.changed) delete state.since;
     state.changed = true;
     this.schedule(tab);
+  }
+
+  // Closing owns the backup decision until commit or cancellation. Keep the original deadline.
+  beginClose(tabs: NoteTab[]): BackupSettings {
+    for (const tab of tabs) {
+      this.stop(tab);
+      this.status(tab).closing = this.settings;
+    }
+    return this.settings;
+  }
+
+  resume(tabs: NoteTab[]): void {
+    for (const tab of tabs) {
+      delete this.status(tab).closing;
+      this.schedule(tab);
+    }
   }
 
   // One fixed deadline per changed document. Continued typing never postpones it.
@@ -177,6 +223,7 @@ export class VersionBackups {
     // deadline for an already edited background tab.
     const now = Date.now();
     state.since ??= now;
+    if (state.closing || (tab.remote && !tab.remote.connectionId)) return;
     const delay = Math.max(0, this.settings.minutes * 60_000 - (now - state.since));
     state.timer = window.setTimeout(() => {
       state.timer = undefined;
@@ -192,39 +239,70 @@ export class VersionBackups {
     state.timer = undefined;
   }
 
-  async saved(tab: NoteTab, oldKey: string, saveAs: boolean, explicit: boolean): Promise<void> {
+  async saved(tab: NoteTab, oldKey: string, explicit: boolean): Promise<void> {
     if (!isNativeApp()) return;
     const key = documentKey(tab);
     if (key !== oldKey) {
-      if (oldKey.startsWith('draft:') || (!saveAs && oldKey.startsWith('local:'))) {
-        await this.request({ op: 'associate', key: oldKey, newKey: key, title: tab.title });
+      if (oldKey.startsWith('draft:')) {
+        await this.request({ op: 'associate', key: oldKey, newKey: key, title: tab.title }, tab);
       } else {
         this.stop(tab);
         this.states.delete(tab);
       }
       this.edited(tab);
     }
-    if (explicit && this.settings.onSave && this.automatic(tab)) {
+    if (explicit && this.automaticEvent(tab, 'onSave')) {
       await this.create(tab, 'auto', tab.savedContent);
     }
   }
 
-  async retry(tab: NoteTab): Promise<void> {
-    if (!tab.remote || tab.awaitingRemote || !this.automatic(tab)) return;
+  connectionChanged(tab: NoteTab): void {
+    this.stop(tab);
+    if (tab.remote?.connectionId) this.schedule(tab);
+  }
+
+  async retry(tab: NoteTab, fromClose = false): Promise<void> {
+    const remote = tab.remote;
+    if (!remote?.identity || !remote.connectionId || tab.awaitingRemote || !this.automatic(tab)) return;
     const state = this.status(tab);
-    if (state.initialRetry !== undefined) await this.create(tab, 'initial', state.initialRetry);
-    if (state.autoRetry !== undefined) await this.create(tab, 'auto', state.autoRetry);
+    const settings = this.settings;
+    for (const kind of ['initial', 'auto'] as const) {
+      if (tab.remote !== remote || settings !== this.settings || Boolean(state.closing) !== fromClose) return;
+      // A new channel may retry an interrupted initial request. Let later edits settle first.
+      for (const owner of this.pending.values()) if (owner.tab === tab && !owner.initial) return;
+      if (kind === 'initial' && (!settings.initial || state.closing?.initial === false)) continue;
+      const pending = kind === 'initial' ? state.initialRetry : state.autoRetry;
+      if (pending && pending.inFlight !== documentKey(tab) &&
+          pending.remote.identity === remote.identity && pending.remote.remotePath === remote.remotePath &&
+          pending.backupPath === this.settings.backupPath) await this.create(tab, kind, pending);
+    }
   }
 
   async replacing(tab: NoteTab): Promise<void> {
     if (this.automatic(tab)) await this.create(tab, 'auto');
   }
 
-  async flush(tabs: NoteTab[]): Promise<void> {
-    await Promise.all([...this.pending]);
-    await Promise.all(tabs.map(tab => this.retry(tab)));
-    const writes = tabs.filter(tab => this.onClose(tab) && this.status(tab).changed)
-      .map(tab => this.create(tab, 'auto'));
-    await Promise.all([...this.pending, ...writes]);
+  async flush(tabs: NoteTab[], settings: BackupSettings): Promise<void> {
+    const closing = tabs.filter(tab => this.onClose(tab)).map(tab => ({tab, remote: tab.remote}));
+    const relevant = [...this.pending].filter(([, owner]) => tabs.includes(owner.tab));
+    const pending = await Promise.allSettled(relevant.map(([task]) => task));
+    const results = await Promise.allSettled(closing.map(async ({tab, remote}) => {
+      const allowed = () => {
+        if (!this.onClose(tab) || this.status(tab).closing !== settings) return false;
+        if (remote && (settings.backupPath !== this.settings.backupPath || tab.remote !== remote)) {
+          throw Error('SSH 连接或备份目录已变更，未进行关闭备份');
+        }
+        return settings.auto && settings.onClose && (!remote || settings.remote);
+      };
+      if (!allowed()) return;
+      let failure;
+      try { await this.retry(tab, true); } catch (error) { failure = error; }
+      // Failure to protect the original must not prevent backing up the newest edits.
+      if (allowed() && this.status(tab).changed) await this.create(tab, 'auto');
+      if (failure) throw failure;
+    }));
+    for (const result of [...pending, ...results]) {
+      if (result.status === 'rejected') throw result.reason;
+    }
   }
 }

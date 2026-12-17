@@ -5,13 +5,31 @@ import WebKit
 final class PdfExporter: NSObject, WKNavigationDelegate {
     private static var activeExporters: [PdfExporter] = []
 
+    // Embedded images bypass the local and SSH URL handlers.
+    private final class EmbeddedImages: NSObject, WKScriptMessageHandlerWithReply {
+        private let queue = DispatchQueue(label: "7note.pdfEmbedded", qos: .userInitiated)
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                                   replyHandler: @escaping (Any?, String?) -> Void) {
+            guard let uri = message.body as? String else { replyHandler(false, nil); return }
+            queue.async {
+                let valid = ImageAssetStore.embeddedData(uri).map(ImageAssetStore.isValidForExport) ?? false
+                DispatchQueue.main.async { replyHandler(valid, nil) }
+            }
+        }
+    }
+
     private let offscreenWindow: NSWindow
     private let webView: WKWebView
-    private let destURL: URL
+    private let destination: ExportDestination
+    private let printURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
     private let completion: (Bool, String?) -> Void
+    private var printing = false
+    private var finished = false
 
-    private init(html: String, accentColor: String, destURL: URL, completion: @escaping (Bool, String?) -> Void) {
-        self.destURL = destURL
+    private init(html: String, accentColor: String, remoteHostId: String?, destination: ExportDestination,
+                 completion: @escaping (Bool, String?) -> Void) {
+        self.destination = destination
         self.completion = completion
 
         // Exact A4 printable area at WebKit's 96 CSS px/inch (72 pt/inch):
@@ -26,39 +44,98 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
 
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
-        cfg.setURLSchemeHandler(LocalImageSchemeHandler(), forURLScheme: "localimg")
-        cfg.setURLSchemeHandler(RemoteImageSchemeHandler(), forURLScheme: "remoteimg")
+        cfg.userContentController.addScriptMessageHandler(EmbeddedImages(), contentWorld: .defaultClient, name: "checkEmbedded")
+        cfg.setURLSchemeHandler(LocalImageSchemeHandler(fontsOnly: remoteHostId != nil, exporting: true), forURLScheme: "localimg")
+        if let remoteHostId {
+            cfg.setURLSchemeHandler(RemoteImageSchemeHandler(exportHost: remoteHostId, validate: ImageAssetStore.isValidForExport),
+                                    forURLScheme: "remoteimg")
+        }
         self.webView = WKWebView(frame: frame, configuration: cfg)
         self.offscreenWindow.contentView = self.webView
 
         super.init()
         self.webView.navigationDelegate = self
         self.webView.loadHTMLString(Self.wrapPrintDocument(bodyHTML: html, accentColor: accentColor), baseURL: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35) { [weak self] in
+            guard let self, !self.printing else { return }
+            self.finish(success: false, error: "PDF 资源加载或排版超时")
+        }
     }
 
-    static func export(html: String, accentColor: String = "#4B2546", to destURL: URL, completion: @escaping (Bool, String?) -> Void) {
-        let exporter = PdfExporter(html: html, accentColor: accentColor, destURL: destURL, completion: completion)
-        activeExporters.append(exporter)
+    static func export(html: String, accentColor: String = "#4B2546", remoteHostId: String? = nil,
+                       to destURL: URL, completion: @escaping (Bool, String?) -> Void) {
+        do {
+            activeExporters.append(PdfExporter(html: html, accentColor: accentColor, remoteHostId: remoteHostId,
+                                               destination: try ExportDestination(destURL), completion: completion))
+        } catch {
+            completion(false, error.localizedDescription)
+        }
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // Wait for images to decode, then pack content into exact A4 page boxes using live WebKit layout measurement.
-        // This guarantees zero drift across pages, zero split table rows, no orphaned headings, and repeated <thead> headers.
-        let prepareJS = """
-        Promise.all([
-          document.fonts ? document.fonts.ready : Promise.resolve(),
-          ...Array.from(document.images).map(img =>
-            img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })
-          )
-        ]).then(() => {
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // Start after parsing, without waiting indefinitely for the page's load event.
+        let prepareJS = #"""
+        if (document.readyState === 'loading') {
+          await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
+        }
+        document.querySelectorAll('img.ProseMirror-separator:not([src])').forEach(img => img.remove());
+        function imageLabel(img, index) {
+          const label = '图片 ' + (index + 1);
+          try {
+            const url = new URL(img.currentSrc || img.src);
+            if (url.protocol === 'data:') return label + '（内嵌）';
+            const path = ['localimg:', 'remoteimg:'].includes(url.protocol)
+              ? url.searchParams.get('path')
+              : ['file:', 'https:', 'http:'].includes(url.protocol) ? decodeURIComponent(url.pathname) : '';
+            const name = path?.split(/[?#]/)[0].split('/').pop();
+            if (name) return label + ' · ' + name.slice(0, 180);
+          } catch {}
+          return label;
+        }
+        const embedded = new Map();
+        const webImages = {};
+        async function checkResources() {
+          const images = Array.from(document.images);
+          const pending = new Set(images);
+          const decoded = images.map(async (img, index) => {
+            img.loading = 'eager';
+            try {
+              await img.decode();
+              const src = img.currentSrc || img.src;
+              if (/^https?:/i.test(src)) webImages[src.split('#')[0]] ??= imageLabel(img, index);
+              if (/^data:/i.test(src)) {
+                if (!embedded.has(src)) embedded.set(src, window.webkit.messageHandlers.checkEmbedded.postMessage(src));
+                if (!await embedded.get(src)) return;
+              }
+              if (img.naturalWidth && img.naturalHeight) pending.delete(img);
+            } catch {}
+          });
+          // Force style calculation so fonts used by this document are requested.
+          void document.body.offsetHeight;
+          let timer;
+          await Promise.race([
+            Promise.all([...decoded, document.fonts.ready]),
+            new Promise(resolve => { timer = setTimeout(resolve, 15000); })
+          ]);
+          clearTimeout(timer);
+          const errors = images.flatMap((img, i) => pending.has(img) ? [imageLabel(img, i)] : []);
+          if (document.fonts.status !== 'loaded' || [...document.fonts].some(font => font.status === 'error')) {
+            errors.push('字体加载失败');
+          }
+          if (document.querySelector('.katex') && !document.getElementById('katex-css').textContent.trim()) {
+            errors.push('KaTeX 公式样式');
+          }
+          return errors;
+        }
+        function paginate() {
           // WebKit A4 printable height at 671px width with 42pt top/bottom margins is ~945px;
           // packing to 855px leaves ~90px safety cushion for CoreText PDF font metric differences so no page ever spills.
           const PAGE_H = 855;
           const doc = document.querySelector('article.doc');
-          if (!doc) return true;
+          if (!doc) throw Error('missing document');
 
           const blocks = Array.from(doc.children);
-          if (blocks.length === 0) return true;
+          if (blocks.length === 0) return;
 
           // Pre-lock exact percentage column widths on every table BEFORE moving nodes so all split segments align identically
           for (const el of blocks) {
@@ -236,18 +313,61 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
             pages.pop().remove();
           }
 
-          return true;
-        });
-        """
-        webView.evaluateJavaScript(prepareJS) { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                self.runPrintOperation()
+        }
+        let errors = await checkResources();
+        if (!errors.length) {
+          paginate();
+          errors = await checkResources(); // Table headings can contain cloned images.
+        }
+        return {errors, webImages};
+        """#
+        webView.callAsyncJavaScript(prepareJS, arguments: [:], in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, !self.finished, !self.printing else { return }
+            guard case let .success(value) = result, let resources = value as? [String: Any],
+                  let missing = resources["errors"] as? [String], let web = resources["webImages"] as? [String: String] else {
+                self.finish(success: false, error: "PDF 排版失败")
+                return
+            }
+            guard !web.isEmpty else { self.printIfReady(missing); return }
+            // Verify exactly what WebKit downloaded, without fetching it again or writing a cache.
+            webView.createWebArchiveData { snapshot in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let invalid = Self.invalidWebImages(try? snapshot.get(), expected: web)
+                    DispatchQueue.main.async { self.printIfReady(missing + invalid) }
+                }
             }
         }
     }
 
+    nonisolated static func invalidWebImages(_ archive: Data?, expected: [String: String]) -> [String] {
+        var pending = expected
+        if let archive, let plist = try? PropertyListSerialization.propertyList(from: archive, format: nil) as? [String: Any],
+           let resources = plist["WebSubresources"] as? [[String: Any]] {
+            for item in resources {
+                guard let url = item["WebResourceURL"] as? String, pending[url] != nil,
+                      let bytes = item["WebResourceData"] as? Data, ImageAssetStore.isValidForExport(bytes) else { continue }
+                pending.removeValue(forKey: url)
+            }
+        }
+        return pending.values.sorted()
+    }
+
+    private func printIfReady(_ missing: [String]) {
+        guard !finished, !printing else { return }
+        guard missing.isEmpty else {
+            finish(success: false, error: "PDF 资源无法加载\n" + missing.joined(separator: "\n"))
+            return
+        }
+        printing = true
+        runPrintOperation()
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(success: false, error: error.localizedDescription)
+        finish(success: false, error: "PDF 文档加载失败")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(success: false, error: "PDF 文档加载失败")
     }
 
     private func runPrintOperation() {
@@ -263,7 +383,7 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
         printInfo.isHorizontallyCentered = false
         printInfo.isVerticallyCentered = false
         printInfo.jobDisposition = .save
-        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = destURL
+        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = printURL
         printInfo.dictionary()[NSPrintInfo.AttributeKey.headerAndFooter] = false
 
         let op = webView.printOperation(with: printInfo)
@@ -278,11 +398,27 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
     }
 
     @objc private func printOperationDidRun(_ op: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
-        let exists = FileManager.default.fileExists(atPath: destURL.path)
-        finish(success: success && exists, error: (success && exists) ? nil : "PDF 生成失败")
+        guard success, let pdf = CGPDFDocument(printURL as CFURL), pdf.numberOfPages > 0 else {
+            finish(success: false, error: "PDF 生成失败")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [destination, printURL] in
+            do {
+                try destination.write(Data(contentsOf: printURL, options: .mappedIfSafe))
+                DispatchQueue.main.async { self.finish(success: true, error: nil) }
+            } catch {
+                DispatchQueue.main.async { self.finish(success: false, error: error.localizedDescription) }
+            }
+        }
     }
 
     private func finish(success: Bool, error: String?) {
+        guard !finished else { return }
+        finished = true
+        destination.release()
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        try? FileManager.default.removeItem(at: printURL)
         completion(success, error)
         DispatchQueue.main.async {
             self.offscreenWindow.orderOut(nil)
@@ -314,7 +450,7 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
         <html lang="zh-CN">
         <head>
         <meta charset="UTF-8" />
-        <style>
+        <style id="katex-css">
           \(katexCSS)
         </style>
         <style>
@@ -457,7 +593,7 @@ final class PdfExporter: NSObject, WKNavigationDelegate {
           th p, td p { margin: 0; }
 
           /* Images */
-          .image-node { margin: 12px 0; break-inside: avoid; page-break-inside: avoid; }
+          .image-node { display: inline-block; max-width: 100%; vertical-align: middle; break-inside: avoid; }
           .image-frame { display: inline-block; max-width: 100%; }
           img { display: block; max-width: 100%; max-height: 820px; height: auto; border-radius: 10px; }
 

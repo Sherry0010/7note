@@ -1,6 +1,7 @@
 import Cocoa
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 struct DocxExportOptions {
     var firstLineIndent: Bool = false
@@ -36,6 +37,7 @@ final class DocxExporter {
 
     private var relationships: [Relationship] = []
     private var mediaItems: [MediaItem] = []
+    private var failedImages: [String] = []
     private var nextRelNum = 1
     private var nextDocPrId = 1
     private var orderedNumIds: [Int] = []
@@ -70,18 +72,15 @@ final class DocxExporter {
         options: DocxExportOptions = DocxExportOptions(),
         to destURL: URL
     ) throws {
-        let exporter = DocxExporter(baseDir: baseDir, options: options)
-        let data = exporter.buildDocxData(docJSON: docJSON)
-        try data.write(to: destURL, options: .atomic)
+        try export(docJSON: docJSON, baseDir: baseDir, options: options, to: ExportDestination(destURL))
     }
 
-    static func buildData(
-        docJSON: [String: Any],
-        baseDir: String?,
-        options: DocxExportOptions = DocxExportOptions()
-    ) -> Data {
+    static func export(docJSON: [String: Any], baseDir: String?, options: DocxExportOptions = DocxExportOptions(),
+                       to destination: ExportDestination) throws {
+        defer { destination.release() }
         let exporter = DocxExporter(baseDir: baseDir, options: options)
-        return exporter.buildDocxData(docJSON: docJSON)
+        let data = try exporter.buildDocxData(docJSON: docJSON)
+        try destination.write(data)
     }
 
     private func allocRelId() -> String {
@@ -96,11 +95,15 @@ final class DocxExporter {
         return id
     }
 
-    private func buildDocxData(docJSON: [String: Any]) -> Data {
+    private func buildDocxData(docJSON: [String: Any]) throws -> Data {
         let contentNodes = (docJSON["content"] as? [[String: Any]]) ?? []
         var bodyXML = ""
         for node in contentNodes {
             bodyXML.append(renderBlockNode(node, listContext: nil))
+        }
+        guard failedImages.isEmpty else {
+            let message = "以下图片无法读取或转换，已停止导出\n" + failedImages.joined(separator: "\n")
+            throw NSError(domain: "7note.docx", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }
         if bodyXML.isEmpty {
             bodyXML = "<w:p><w:pPr><w:pStyle w:val=\"Normal\"/></w:pPr></w:p>"
@@ -121,9 +124,7 @@ final class DocxExporter {
         zip.addFile(path: "word/_rels/document.xml.rels", text: relsXML)
 
         for item in mediaItems {
-            // PNG/JPG/WebP are already compressed; store directly for speed & zero quality loss
-            let shouldCompress = (item.ext == "bmp" || item.ext == "svg")
-            zip.addFile(path: "word/media/\(item.fileName)", data: item.data, compress: shouldCompress)
+            zip.addFile(path: "word/media/\(item.fileName)", data: item.data, compress: item.ext == "bmp")
         }
 
         return zip.finalize()
@@ -290,7 +291,7 @@ final class DocxExporter {
         isHeaderCell: Bool = false
     ) -> String {
         // Standalone image inside a paragraph renders cleanly without firstLineIndent
-        if children.count == 1, (children[0]["type"] as? String) == "image" {
+        if listContext == nil, children.count == 1, (children[0]["type"] as? String) == "image" {
             let attrs = (children[0]["attrs"] as? [String: Any]) ?? [:]
             return renderImageParagraph(attrs: attrs, inTableCell: inTableCell)
         }
@@ -384,7 +385,7 @@ final class DocxExporter {
                 runs.append("<w:r>\(rPr)<w:br/></w:r>")
             }
             if !line.isEmpty {
-                runs.append("<w:r>\(rPr)<w:t xml:space=\"preserve\">\(escapeXML(line))</w:t></w:r>")
+                runs.append("<w:r>\(rPr)<w:t xml:space=\"preserve\">\(LatexToOmml.escapeXML(line))</w:t></w:r>")
             }
         }
         return """
@@ -621,7 +622,7 @@ final class DocxExporter {
         }
 
         let rPr = props.isEmpty ? "" : "<w:rPr>\(props)</w:rPr>"
-        return "<w:r>\(rPr)<w:t xml:space=\"preserve\">\(escapeXML(text))</w:t></w:r>"
+        return "<w:r>\(rPr)<w:t xml:space=\"preserve\">\(LatexToOmml.escapeXML(text))</w:t></w:r>"
     }
 
     // MARK: - Image Resolution & DrawingML
@@ -644,13 +645,15 @@ final class DocxExporter {
     }
 
     private func buildImageDrawingRun(attrs: [String: Any], maxWidthEmu: Int64) -> String? {
-        guard let rawSrc = attrs["src"] as? String, !rawSrc.isEmpty,
-              let resolved = loadImageData(rawSrc: rawSrc) else {
+        let rawSrc = attrs["src"] as? String ?? ""
+        guard let bytes = loadImageData(rawSrc: rawSrc), let resolved = normalizeImageForWord(bytes) else {
+            let number = mediaItems.count + failedImages.count + 1
+            let label = imageLabel(rawSrc, alt: attrs["alt"] as? String ?? "")
+            failedImages.append("• \(number)  \(label)")
             return nil
         }
 
-        let (pixelW, pixelH) = imagePixelSize(data: resolved.data) ?? (600, 400)
-        let aspect = Double(max(1, pixelH)) / Double(max(1, pixelW))
+        let aspect = Double(resolved.height) / Double(resolved.width)
 
         // Respect user-dragged width attribute (CSS px -> EMU: 9525 EMU/px), capped to page width
         let requestedPx: Double? = {
@@ -659,13 +662,8 @@ final class DocxExporter {
             return nil
         }()
 
-        var cx: Int64
-        if let reqPx = requestedPx, reqPx > 10 {
-            cx = Int64(reqPx * 9525.0)
-        } else {
-            cx = Int64(Double(pixelW) * 9525.0)
-        }
-        cx = min(cx, maxWidthEmu)
+        let width = requestedPx.flatMap { $0.isFinite && $0 > 10 ? $0 : nil } ?? Double(resolved.width)
+        var cx = Int64(min(width * 9525.0, Double(maxWidthEmu)))
         var cy = Int64(Double(cx) * aspect)
         if cy > maxImageHeightEmu {
             cy = maxImageHeightEmu
@@ -687,7 +685,7 @@ final class DocxExporter {
         ))
 
         let docPrId = allocDocPrId()
-        let alt = escapeXML((attrs["alt"] as? String) ?? "image\(mediaIdx)")
+        let alt = LatexToOmml.escapeXML((attrs["alt"] as? String) ?? "image\(mediaIdx)")
 
         return """
         <w:r>
@@ -723,93 +721,77 @@ final class DocxExporter {
         """
     }
 
-    private func loadImageData(rawSrc: String) -> (data: Data, ext: String)? {
-        // 1. Base64 data URL
-        if rawSrc.lowercased().hasPrefix("data:image/") {
-            guard let commaIdx = rawSrc.firstIndex(of: ",") else { return nil }
-            let header = String(rawSrc[..<commaIdx]).lowercased()
-            let b64 = String(rawSrc[rawSrc.index(after: commaIdx)...])
-            guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
-            let ext: String
-            if header.contains("jpeg") || header.contains("jpg") { ext = "jpg" }
-            else if header.contains("gif") { ext = "gif" }
-            else if header.contains("webp") { ext = "webp" }
-            else { ext = "png" }
-            return normalizeImageForWord(data: data, ext: ext)
+    private func imageLabel(_ src: String, alt: String) -> String {
+        if src.isEmpty || src.prefix(5).lowercased() == "data:" { return alt.isEmpty ? "内嵌图片" : alt }
+        if let url = URLComponents(string: src), let scheme = url.scheme {
+            if ["remoteimg", "localimg"].contains(scheme),
+               let path = url.queryItems?.first(where: { $0.name == "path" })?.value { return path }
+            return (url.host ?? "") + url.path
+        }
+        return src.removingPercentEncoding ?? src
+    }
+
+    private func loadImageData(rawSrc: String) -> Data? {
+        guard !rawSrc.isEmpty, !rawSrc.hasPrefix("//") else { return nil }
+        if rawSrc.prefix(11).lowercased() == "data:image/" {
+            return ImageAssetStore.embeddedData(rawSrc)
         }
 
-        // 2. remoteimg://file?host=<id>&path=<encodedPath>
-        if rawSrc.hasPrefix("remoteimg://"),
-           let comps = URLComponents(string: rawSrc),
-           let hostId = comps.queryItems?.first(where: { $0.name == "host" })?.value,
-           let p = comps.queryItems?.first(where: { $0.name == "path" })?.value,
-           let fetched = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: p) {
-            return normalizeImageForWord(data: fetched.data, ext: fetched.ext)
-        }
-
-        // 3. Relative path inside a remote SSH document
-        if let remoteHost = options.remoteHostId, !remoteHost.isEmpty,
-           !rawSrc.hasPrefix("localimg://"), !rawSrc.hasPrefix("file://"),
-           !rawSrc.lowercased().hasPrefix("http://"), !rawSrc.lowercased().hasPrefix("https://") {
+        let url = URLComponents(string: rawSrc)
+        let path: String
+        let scheme = url?.scheme?.lowercased()
+        switch scheme {
+        case "remoteimg", "localimg":
+            if scheme == "remoteimg" {
+                guard let host = options.remoteHostId, url?.queryItems?.first(where: { $0.name == "host" })?.value == host else { return nil }
+            } else if options.remoteHostId != nil { return nil }
+            guard let p = url?.queryItems?.first(where: { $0.name == "path" })?.value else { return nil }
+            path = p
+        case "file":
+            guard options.remoteHostId == nil, let url, (url.host ?? "").isEmpty || url.host == "localhost" else { return nil }
+            path = url.path
+        case nil:
             let decoded = rawSrc.removingPercentEncoding ?? rawSrc
-            let remotePath: String
             if decoded.hasPrefix("/") {
-                remotePath = decoded
+                path = decoded
             } else if let dir = baseDir, !dir.isEmpty {
-                remotePath = URL(fileURLWithPath: dir).appendingPathComponent(decoded).standardizedFileURL.path
+                path = URL(fileURLWithPath: dir).appendingPathComponent(decoded).standardizedFileURL.path
             } else {
                 return nil
             }
-            if let fetched = SSHManager.shared.fetchRemoteImageData(hostId: remoteHost, remotePath: remotePath) {
-                return normalizeImageForWord(data: fetched.data, ext: fetched.ext)
-            }
-            return nil
+        default: return nil
         }
-
-        // 4. localimg://file?path=...
-        var filePath = rawSrc
-        if rawSrc.hasPrefix("localimg://"),
-           let comps = URLComponents(string: rawSrc),
-           let p = comps.queryItems?.first(where: { $0.name == "path" })?.value {
-            filePath = p
-        } else if rawSrc.hasPrefix("file://"), let u = URL(string: rawSrc) {
-            filePath = u.path
-        } else {
-            filePath = rawSrc.removingPercentEncoding ?? rawSrc
-            if !filePath.hasPrefix("/") {
-                guard let dir = baseDir, !dir.isEmpty else { return nil }
-                filePath = URL(fileURLWithPath: dir).appendingPathComponent(filePath).standardizedFileURL.path
-            }
+        guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        if let host = options.remoteHostId {
+            return SSHManager.shared.fetchRemoteImageData(hostId: host, remotePath: path)?.data
         }
-
-        let url = URL(fileURLWithPath: filePath)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let ext = url.pathExtension.lowercased()
-        let safeExt = ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(ext) ? (ext == "jpeg" ? "jpg" : ext) : "png"
-        return normalizeImageForWord(data: data, ext: safeExt)
+        let file = URL(fileURLWithPath: path)
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+        return try? Data(contentsOf: file)
     }
 
-    /// Word/WPS support PNG/JPG/GIF universally; convert WebP to PNG so older Word versions also render cleanly.
-    private func normalizeImageForWord(data: Data, ext: String) -> (data: Data, ext: String) {
-        if ext == "webp",
-           let img = NSImage(data: data),
-           let tiff = img.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            return (png, "png")
+    private func normalizeImageForWord(_ data: Data) -> (data: Data, ext: String, width: Int, height: Int)? {
+        var bytes = data
+        // ImageIO on some versions of macOS cannot open SVG directly.
+        if ImageAssetStore.isSVG(data), let tiff = NSImage(data: data)?.tiffRepresentation {
+            bytes = tiff
         }
-        return (data, ext)
-    }
-
-    private func imagePixelSize(data: Data) -> (Int, Int)? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let w = props[kCGImagePropertyPixelWidth] as? Int,
-              let h = props[kCGImagePropertyPixelHeight] as? Int,
-              w > 0, h > 0 else {
-            return nil
+        guard let source = ImageAssetStore.imageSource(bytes),
+              let id = CGImageSourceGetType(source), let type = UTType(id as String),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        let ext: String
+        switch type {
+        case .png: ext = "png"
+        case .jpeg: ext = "jpg"
+        case .gif: ext = "gif"
+        case .bmp: ext = "bmp"
+        default:
+            guard let png = ImageAssetStore.previewPNG(source) else { return nil }
+            bytes = png
+            ext = "png"
         }
-        return (w, h)
+        return (bytes, ext, image.width, image.height)
     }
 
     // MARK: - Color Helpers
@@ -852,10 +834,6 @@ final class DocxExporter {
 
     private func clampByte(_ v: Double) -> Int {
         min(255, max(0, Int(v.rounded())))
-    }
-
-    private func escapeXML(_ text: String) -> String {
-        LatexToOmml.escapeXML(text)
     }
 
     // MARK: - OOXML Part Builders
@@ -1060,7 +1038,7 @@ final class DocxExporter {
         var rels = ""
         for rel in relationships {
             let modeAttr = rel.targetMode.map { " TargetMode=\"\($0)\"" } ?? ""
-            rels.append("  <Relationship Id=\"\(rel.id)\" Type=\"\(rel.type)\" Target=\"\(escapeXML(rel.target))\"\(modeAttr)/>\n")
+            rels.append("  <Relationship Id=\"\(rel.id)\" Type=\"\(rel.type)\" Target=\"\(LatexToOmml.escapeXML(rel.target))\"\(modeAttr)/>\n")
         }
         return """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1072,17 +1050,9 @@ final class DocxExporter {
     private func buildContentTypesXML() -> String {
         var extraExts = Set<String>()
         for m in mediaItems { extraExts.insert(m.ext) }
-        let mimeMap: [String: String] = [
-            "png": "image/png",
-            "jpg": "image/jpeg",
-            "jpeg": "image/jpeg",
-            "gif": "image/gif",
-            "bmp": "image/bmp",
-            "webp": "image/webp",
-        ]
         var mediaDefaults = ""
         for ext in extraExts.sorted() {
-            if let mime = mimeMap[ext] {
+            if let mime = ImageAssetStore.mimeTypes[ext] {
                 mediaDefaults.append("  <Default Extension=\"\(ext)\" ContentType=\"\(mime)\"/>\n")
             }
         }

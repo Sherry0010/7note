@@ -5,8 +5,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowControllers: [MainWindowController] = []
     private weak var lastActiveController: MainWindowController?
     private var pendingLaunchURLs: [URL] = []
+    private var launched = false
     private var themeMenuItems: [String: NSMenuItem] = [:]
     private var isTerminating = false
+    private var closeInProgress = false
 
     private var activeController: MainWindowController? {
         if let keyWin = NSApp.keyWindow,
@@ -32,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        launched = true
         if !pendingLaunchURLs.isEmpty {
             let urls = pendingLaunchURLs
             pendingLaunchURLs.removeAll()
@@ -42,55 +45,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isTerminating else { return .terminateLater }
         guard !windowControllers.isEmpty else { return .terminateNow }
-        isTerminating = true
-        let group = DispatchGroup()
-        var failed = false
-        for controller in windowControllers {
-            group.enter()
-            controller.prepareForClose { success in
-                if !success { failed = true }
-                group.leave()
-            }
+        guard !closeInProgress, windowControllers.allSatisfy(\.isWebReady) else {
+            UpdateManager.shared.cancelStagedRestart()
+            NSSound.beep()
+            return .terminateCancel
         }
-        group.notify(queue: .main) {
-            let proceed = !failed || MainWindowController.confirmCloseWithoutBackup(quitting: true)
-            if !proceed {
-                self.isTerminating = false
-                self.windowControllers.forEach { $0.cancelClose() }
-            }
-            sender.reply(toApplicationShouldTerminate: proceed)
-        }
+        coordinateClose(windowControllers, quitting: true)
         return .terminateLater
+    }
+
+    private func coordinateClose(_ targets: [MainWindowController], quitting: Bool) {
+        closeInProgress = true
+        isTerminating = quitting
+        targets.forEach { $0.isClosing = true }
+        Task { @MainActor in
+            let authorized = await CloseCoordinator.run(
+                targets.map(\.bridge), sessions: .shared, keepWindows: quitting || windowControllers.count == 1,
+                canCommit: { self.pendingLaunchURLs.isEmpty }
+            )
+            if !authorized {
+                targets.forEach { $0.isClosing = false }
+                isTerminating = false
+                if quitting { UpdateManager.shared.cancelStagedRestart() }
+            }
+            if quitting {
+                NSApp.reply(toApplicationShouldTerminate: authorized)
+            } else if authorized {
+                targets.first?.window?.close()
+            }
+            closeInProgress = false
+            if !authorized {
+                if !pendingLaunchURLs.isEmpty {
+                    let urls = pendingLaunchURLs
+                    pendingLaunchURLs.removeAll()
+                    application(NSApp, open: urls)
+                }
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
         SSHManager.shared.disconnectAll()
+        UpdateManager.shared.launchStagedRestart()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        if let controller = activeController {
-            controller.showWindow(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            controller.openFiles(urls)
-        } else if !windowControllers.isEmpty {
-            let ctrl = windowControllers[0]
-            ctrl.showWindow(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            ctrl.openFiles(urls)
-        } else {
+        // Finder can deliver open events before restored windows exist.
+        // Avoid creating two editors with the same session identifier.
+        if !launched || closeInProgress || isTerminating {
             pendingLaunchURLs.append(contentsOf: urls)
-            if NSApp.isRunning {
-                let ctrl = createWindow(windowId: "main", autosaveFrame: true)
-                let queued = pendingLaunchURLs
-                pendingLaunchURLs.removeAll()
-                ctrl.openFiles(queued)
-            }
+            return
         }
+        let controller = activeController ?? createWindow(windowId: SessionStore.shared.savedWindowIds().first ?? "main",
+                                                           autosaveFrame: true)
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        controller.openFiles(urls)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
+        if !flag, launched, !closeInProgress, !isTerminating {
             if let existing = windowControllers.first {
                 existing.showWindow(nil)
             } else {
@@ -133,11 +148,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.lastActiveController = ctrl
         }
 
+        controller.onCloseRequested = { [weak self] window in
+            guard let self, !self.closeInProgress, !self.isTerminating else { return }
+            guard window.isWebReady else { NSSound.beep(); return }
+            self.coordinateClose([window], quitting: false)
+        }
+
         controller.onWindowClosed = { [weak self] closed in
             guard let self = self else { return }
-            if !self.isTerminating && self.windowControllers.count > 1 {
-                SessionStore.shared.removeWindowSession(windowId: closed.windowId)
-            }
+            if !self.isTerminating { UpdateManager.shared.cancelDownload(owner: closed.windowId) }
             self.windowControllers.removeAll { $0 === closed }
             if self.lastActiveController === closed {
                 self.lastActiveController = self.windowControllers.last
@@ -157,12 +176,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         controller.bridge.onDetachTab = { [weak self] payload in
-            self?.openDetachedTabWindow(payload: payload)
+            self?.openDetachedTabWindow(from: id, payload: payload) ?? false
         }
 
-        controller.bridge.onPreferencesUpdated = { [weak self, weak controller] prefs in
-            guard let self = self else { return }
-            for other in self.windowControllers where other !== controller {
+        controller.bridge.onPreferencesUpdated = { [weak self] prefs in
+            guard let self else { return }
+            // The sender can also be behind a concurrent edit from a different window.
+            for other in self.windowControllers {
                 other.bridge.sendCommand(type: "syncPreferences", payload: prefs)
             }
         }
@@ -175,13 +195,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openFreshWindow() {
+        guard !closeInProgress, !isTerminating else { return }
         let frame = cascadedFrame(from: activeController?.window?.frame)
         let override: [String: Any] = ["freshWindow": true]
         _ = createWindow(initialFrame: frame, autosaveFrame: false, initialSessionOverride: override)
     }
 
-    private func openDetachedTabWindow(payload: [String: Any]) {
-        guard let tab = payload["tab"] as? [String: Any] else { return }
+    private func openDetachedTabWindow(from source: String, payload: [String: Any]) -> Bool {
+        let id = "win_\(UUID().uuidString)"
+        guard !closeInProgress, !isTerminating,
+              let tab = payload["tab"] as? [String: Any], let tabId = tab["id"] as? String,
+              let remaining = payload["remaining"] as? [String: Any],
+              SessionStore.shared.saveWindowSession(windowId: source, payload: remaining, detached: (id, tab))
+        else { return false }
         let sourceFrame = activeController?.window?.frame
         let width = sourceFrame?.width ?? 1080
         let height = sourceFrame?.height ?? 700
@@ -199,12 +225,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let finalY = max(visible.minY, min(rawY, visible.maxY - clampedH))
 
         let dropFrame = NSRect(x: finalX, y: finalY, width: clampedW, height: clampedH)
-        let tabId = (tab["id"] as? String) ?? "tab_\(UUID().uuidString.prefix(8))"
         let override: [String: Any] = [
             "activeTabId": tabId,
             "tabs": [tab],
         ]
-        _ = createWindow(initialFrame: dropFrame, autosaveFrame: false, initialSessionOverride: override)
+        _ = createWindow(windowId: id, initialFrame: dropFrame, autosaveFrame: false, initialSessionOverride: override)
+        return true
     }
 
     private func cascadedFrame(from base: NSRect?) -> NSRect {
@@ -257,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(withTitle: "保存", action: #selector(cmdSave), keyEquivalent: "s")
         let saveAs = fileMenu.addItem(withTitle: "另存为...", action: #selector(cmdSaveAs), keyEquivalent: "S")
         saveAs.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(withTitle: "整理图片目录…", action: #selector(cmdOrganizeImages), keyEquivalent: "")
         let quickBackup = fileMenu.addItem(withTitle: "快速备份", action: #selector(cmdQuickBackup), keyEquivalent: "s")
         quickBackup.keyEquivalentModifierMask = [.command, .option]
         let versions = fileMenu.addItem(withTitle: "版本历史…", action: #selector(cmdShowVersionHistory), keyEquivalent: "h")
@@ -392,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func cmdOpenFile() { activeController?.bridge.sendCommand(type: "openFile") }
     @objc private func cmdSave() { activeController?.bridge.sendCommand(type: "save") }
     @objc private func cmdSaveAs() { activeController?.bridge.sendCommand(type: "saveAs") }
+    @objc private func cmdOrganizeImages() { activeController?.bridge.sendCommand(type: "organizeImages") }
     @objc private func cmdQuickBackup() { activeController?.bridge.sendCommand(type: "quickBackup") }
     @objc private func cmdShowVersionHistory() { activeController?.bridge.sendCommand(type: "showVersionHistory") }
     @objc private func cmdExportPdf() { activeController?.bridge.sendCommand(type: "exportPdf") }

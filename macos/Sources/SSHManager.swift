@@ -17,11 +17,53 @@ struct SSHHostProfile: Codable {
     var hasKeychainPassword: Bool?
 }
 
-struct SSHDirEntry {
-    let name: String
-    let path: String
-    let isDir: Bool
-    let mtime: Int
+/// Resolve the final destination with OpenSSH (-G), including configuration
+/// inheritance, canonicalization, and ProxyJump. Never use the UI alias as proof.
+struct SSHEndpoint: Codable, Equatable {
+    let host: String
+    let user: String
+    let port: Int
+    let strict: Bool
+
+    init?(configuration: String) {
+        var options: [String: String] = [:]
+        for line in configuration.split(whereSeparator: \.isNewline) {
+            let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            if fields.count == 2 { options[fields[0].lowercased()] = String(fields[1]) }
+        }
+        guard let host = options["hostname"], !host.isEmpty,
+              let user = options["user"], !user.isEmpty,
+              let port = Int(options["port"] ?? ""), (1...65535).contains(port) else { return nil }
+        self.host = host
+        self.port = port
+        self.user = user
+        // No interactive trust prompt in 7note. Unknown keys under "ask" require prior verification.
+        strict = !["accept-new", "false", "no", "off"].contains(options["stricthostkeychecking"])
+    }
+
+    var authenticationLine: String { "debug1: Authenticating to \(host):\(port) as '\(user)'" }
+
+    /// Only trust the authenticated master's private OpenSSH log (-E). Output
+    /// from a proxy, a jump host or the remote shell never goes to that file.
+    func fingerprint(log: String) -> String? {
+        let lines = log.split(whereSeparator: \.isNewline)
+        let targets = lines.filter { $0.hasPrefix("debug1: Authenticating to ") }
+        guard targets.count == 1, targets.first == Substring(authenticationLine) else { return nil }
+        let keys = lines.filter {
+            $0.hasPrefix("debug1: Server host key: ") || $0.hasPrefix("debug1: Server host certificate: ")
+        }
+        guard keys.count == 1, let line = keys.first else { return nil }
+        let fields = line.split(whereSeparator: { $0 == " " || $0 == "," })
+        guard fields.count >= 6, fields[5].hasPrefix("SHA256:") else { return nil }
+        let hash = String(fields[5].dropFirst(7))
+        guard hash.count == 43, Data(base64Encoded: hash + "=")?.count == 32 else { return nil }
+        return String(fields[5])
+    }
+
+    func identity(fingerprint: String) -> String {
+        let key = [host.lowercased(), String(port), user, fingerprint].joined(separator: "\0")
+        return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 /// Manages OpenSSH ControlMaster multiplexed connections, ~/.ssh/config discovery,
@@ -40,7 +82,30 @@ final class SSHManager {
         var manualDisconnect = false
     }
     private var hostGates: [String: HostGate] = [:]
-    private let keychainService = "com.youngzhi.7note.ssh"
+    // Profile IDs are only for connection management. All data operations
+    // (including image URLs and version keys) must supply a live channel ID.
+    // A new master always has a new socket, even on the same verified server.
+    private struct Channel {
+        let id: String
+        let profile: String
+        let endpoint: SSHEndpoint
+        let identity: String
+        let directory: URL
+        var directoryKey: String { "verified:\(profile):\(identity)" }
+        var socket: String { directory.appendingPathComponent("socket").path }
+        var fields: [String: Any] {
+            ["connected": true, "identity": identity, "connectionId": id]
+        }
+    }
+    private struct SavedLogin: Codable {
+        var endpoint: SSHEndpoint
+        var fingerprint: String
+        var password: String
+    }
+    private let sshExecutable: String
+    private let sshConfig: URL?
+    private let keychainService: String?
+    private var active: [String: Channel] = [:]
 
     private struct StoredMeta: Codable {
         var customHosts: [SSHHostProfile] = []
@@ -52,9 +117,19 @@ final class SSHManager {
         var pinnedDirs: [String]?
     }
 
-    private init() {
+    private convenience init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("7note", isDirectory: true)
+        self.init(directory: dir, sshExecutable: "/usr/bin/ssh",
+                  sshConfig: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config"),
+                  keychainService: "com.youngzhi.7note.ssh" + ".verified")
+    }
+
+    // The offline test client uses an isolated profile file and no Keychain.
+    init(directory dir: URL, sshExecutable: String, sshConfig: URL? = nil, keychainService: String? = nil) {
+        self.sshExecutable = sshExecutable
+        self.sshConfig = sshConfig
+        self.keychainService = keychainService
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.configStoreURL = dir.appendingPathComponent("ssh_hosts.json")
 
@@ -72,12 +147,11 @@ final class SSHManager {
         return meta
     }
 
-    private func saveStoredMeta(_ meta: StoredMeta) {
+    @discardableResult private func saveStoredMeta(_ meta: StoredMeta) -> Bool {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(meta) {
-            try? data.write(to: configStoreURL, options: .atomic)
-        }
+        guard let data = try? enc.encode(meta) else { return false }
+        return (try? data.write(to: configStoreURL, options: .atomic)) != nil
     }
 
     func listHosts() -> [[String: Any]] {
@@ -85,24 +159,8 @@ final class SSHManager {
         let meta = loadStoredMeta()
         lock.unlock()
 
-        var combined: [SSHHostProfile] = []
-        let parsed = parseSSHConfig()
-        for var h in parsed {
-            if let ov = meta.overrides[h.id] {
-                if let dp = ov.defaultPath, !dp.isEmpty { h.defaultPath = dp }
-                if let pins = ov.pinnedDirs { h.pinnedDirs = pins }
-            }
-            h.hasKeychainPassword = loadKeychainPassword(hostId: h.id) != nil
-            combined.append(h)
-        }
-
-        for var c in meta.customHosts {
-            c.hasKeychainPassword = loadKeychainPassword(hostId: c.id) != nil
-            combined.append(c)
-        }
-
-        return combined.map { h in
-            [
+        return (parseSSHConfig() + meta.customHosts).map { h in
+            var result: [String: Any] = [
                 "id": h.id,
                 "alias": h.alias,
                 "hostName": h.hostName,
@@ -110,12 +168,23 @@ final class SSHManager {
                 "port": h.port,
                 "identityFile": h.identityFile ?? "",
                 "proxyJump": h.proxyJump ?? "",
-                "defaultPath": h.defaultPath,
-                "pinnedDirs": h.pinnedDirs,
+                "defaultPath": "~",
+                "pinnedDirs": [String](),
                 "source": h.source,
-                "hasKeychainPassword": h.hasKeychainPassword ?? false,
-                "connected": isConnected(hostId: h.id),
+                "hasKeychainPassword": loadLogin(hostId: h.id) != nil,
+                "connected": false,
             ]
+            if let current = channel(profile: h.id), resolve(h) == current.endpoint, masterIsRunning(current) {
+                result.merge(current.fields) { _, new in new }
+                result["hostName"] = current.endpoint.host
+                result["user"] = current.endpoint.user
+                result["port"] = current.endpoint.port
+                // Alias-only bookmarks have no verified owner. Keep them on disk only.
+                let settings = meta.overrides[current.directoryKey]
+                result["defaultPath"] = settings?.defaultPath ?? "~"
+                result["pinnedDirs"] = settings?.pinnedDirs ?? ["~"]
+            }
+            return result
         }
     }
 
@@ -127,14 +196,7 @@ final class SSHManager {
         if let c = meta.customHosts.first(where: { $0.id == id }) {
             return c
         }
-        if var p = parseSSHConfig().first(where: { $0.id == id }) {
-            if let ov = meta.overrides[p.id] {
-                if let dp = ov.defaultPath, !dp.isEmpty { p.defaultPath = dp }
-                if let pins = ov.pinnedDirs { p.pinnedDirs = pins }
-            }
-            return p
-        }
-        return nil
+        return parseSSHConfig().first(where: { $0.id == id })
     }
 
     func saveCustomHost(_ dict: [String: Any]) -> SSHHostProfile {
@@ -172,60 +234,65 @@ final class SSHManager {
         } else {
             meta.customHosts.append(profile)
         }
+        meta.overrides["pending:" + id] = HostOverride(defaultPath: defaultPath, pinnedDirs: [defaultPath])
         saveStoredMeta(meta)
         lock.unlock()
 
-        if let password = dict["password"] as? String, !password.isEmpty {
-            saveKeychainPassword(hostId: id, password: password)
-        }
         return profile
     }
 
-    func removeCustomHost(id: String) {
-        disconnect(hostId: id)
+    func removeCustomHost(id: String) -> Bool {
+        // Another window may have started reconnecting since this menu opened.
+        let state = gate(for: id)
+        guard state.lock.try() else { return false }
+        defer { state.lock.unlock() }
+        guard channel(profile: id) == nil else { return false }
+        let removed = lock.withLock {
+            var meta = loadStoredMeta()
+            guard let index = meta.customHosts.firstIndex(where: { $0.id == id }) else { return false }
+            meta.customHosts.remove(at: index)
+            meta.overrides.removeValue(forKey: id)
+            meta.overrides.removeValue(forKey: "pending:" + id)
+            meta.overrides = meta.overrides.filter { !$0.key.hasPrefix("verified:\(id):") }
+            return saveStoredMeta(meta)
+        }
+        guard removed else { return false }
+        state.manualDisconnect = true
         deleteKeychainPassword(hostId: id)
-        lock.lock()
-        var meta = loadStoredMeta()
-        meta.customHosts.removeAll { $0.id == id }
-        meta.overrides.removeValue(forKey: id)
-        saveStoredMeta(meta)
-        lock.unlock()
+        return true
     }
 
-    func togglePinnedDir(hostId: String, dirPath: String) -> [String] {
+    private func bindDefaultDirectory(_ channel: Channel) {
         lock.lock()
         defer { lock.unlock() }
         var meta = loadStoredMeta()
-        if let idx = meta.customHosts.firstIndex(where: { $0.id == hostId }) {
-            var pins = meta.customHosts[idx].pinnedDirs
-            if let existing = pins.firstIndex(of: dirPath) {
-                pins.remove(at: existing)
-            } else {
-                pins.append(dirPath)
-            }
-            meta.customHosts[idx].pinnedDirs = pins
-            saveStoredMeta(meta)
-            return pins
+        guard let pending = meta.overrides.removeValue(forKey: "pending:" + channel.profile) else { return }
+        meta.overrides[channel.directoryKey] = pending
+        saveStoredMeta(meta)
+    }
+
+    func togglePinnedDir(hostId: String, dirPath: String) -> [String]? {
+        guard let current = channel(handle: hostId) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        var meta = loadStoredMeta()
+        var settings = meta.overrides[current.directoryKey] ?? HostOverride()
+        var pins = settings.pinnedDirs ?? ["~"]
+        if let existing = pins.firstIndex(of: dirPath) {
+            pins.remove(at: existing)
         } else {
-            var ov = meta.overrides[hostId] ?? HostOverride()
-            var pins = ov.pinnedDirs ?? ["~"]
-            if let existing = pins.firstIndex(of: dirPath) {
-                pins.remove(at: existing)
-            } else {
-                pins.append(dirPath)
-            }
-            ov.pinnedDirs = pins
-            meta.overrides[hostId] = ov
-            saveStoredMeta(meta)
-            return pins
+            pins.append(dirPath)
         }
+        settings.pinnedDirs = pins
+        meta.overrides[current.directoryKey] = settings
+        saveStoredMeta(meta)
+        return pins
     }
 
     // MARK: - ~/.ssh/config Parser
 
     private func parseSSHConfig() -> [SSHHostProfile] {
-        let cfgURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
-        guard let raw = try? String(contentsOf: cfgURL, encoding: .utf8) else { return [] }
+        guard let cfgURL = sshConfig, let raw = try? String(contentsOf: cfgURL, encoding: .utf8) else { return [] }
 
         var results: [SSHHostProfile] = []
         var currentAliases: [String] = []
@@ -288,8 +355,8 @@ final class SSHManager {
 
     // MARK: - Keychain Password Management
 
-    func saveKeychainPassword(hostId: String, password: String) {
-        guard let data = password.data(using: .utf8) else { return }
+    private func saveLogin(hostId: String, login: SavedLogin) {
+        guard let keychainService, let data = try? JSONEncoder().encode(login) else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -301,7 +368,8 @@ final class SSHManager {
         SecItemAdd(addQuery as CFDictionary, nil)
     }
 
-    func loadKeychainPassword(hostId: String) -> String? {
+    private func loadLogin(hostId: String) -> SavedLogin? {
+        guard let keychainService else { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -312,10 +380,11 @@ final class SSHManager {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        return try? JSONDecoder().decode(SavedLogin.self, from: data)
     }
 
-    func deleteKeychainPassword(hostId: String) {
+    private func deleteKeychainPassword(hostId: String) {
+        guard let keychainService else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -335,10 +404,24 @@ final class SSHManager {
         return value
     }
 
-    private func socketPath(for hostId: String) -> String {
-        let digest = SHA256.hash(data: Data(hostId.utf8))
-        let short = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return "/tmp/7n_ssh_\(short)"
+    private func channel(profile: String) -> Channel? {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return active[profile]
+    }
+
+    private func channel(handle: String) -> Channel? {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return active.values.first { $0.id == handle }
+    }
+
+    func isCurrent(_ handle: String) -> Bool { channel(handle: handle) != nil }
+
+    private func setChannel(_ value: Channel?, profile: String) {
+        connectionLock.lock()
+        active[profile] = value
+        connectionLock.unlock()
     }
 
     private func targetSpec(for host: SSHHostProfile) -> (args: [String], destination: String) {
@@ -357,20 +440,24 @@ final class SSHManager {
         return (args, dest)
     }
 
-    func isConnected(hostId: String) -> Bool {
-        let sock = socketPath(for: hostId)
-        guard FileManager.default.fileExists(atPath: sock) else { return false }
-        let res = runProcess(
-            executable: "/usr/bin/ssh",
-            arguments: ["-O", "check", "-o", "ControlPath=\(sock)", "placeholder"],
-            timeout: 3
-        )
-        return res.exitCode == 0
+    private func resolve(_ host: SSHHostProfile) -> SSHEndpoint? {
+        let spec = targetSpec(for: host)
+        let result = runProcess(executable: sshExecutable,
+                                arguments: ["-G", "-T"] + spec.args + ["--", spec.destination],
+                                timeout: 6)
+        guard result.exitCode == 0 else { return nil }
+        return SSHEndpoint(configuration: result.stdout)
+    }
+
+    private func masterIsRunning(_ channel: Channel) -> Bool {
+        guard FileManager.default.fileExists(atPath: channel.socket) else { return false }
+        return runProcess(executable: sshExecutable,
+                          arguments: ["-F", "/dev/null", "-S", channel.socket, "-O", "check", "placeholder"],
+                          timeout: 3).exitCode == 0 && isCurrent(channel.id)
     }
 
     func connect(hostId: String, password: String? = nil, saveToKeychain: Bool = false,
                  automatic: Bool = false) -> [String: Any] {
-        // A timer and a user-initiated connect from another window can overlap.
         let state = gate(for: hostId)
         state.lock.lock()
         defer { state.lock.unlock() }
@@ -378,76 +465,120 @@ final class SSHManager {
             return ["connected": false, "manualDisconnect": true]
         }
         state.manualDisconnect = false
-        guard let host = findHost(id: hostId) else {
-            return ["connected": false, "error": "未找到该 SSH 主机配置"]
+        guard let host = findHost(id: hostId), let endpoint = resolve(host) else {
+            retire(profile: hostId)
+            return ["connected": false, "error": "无法核验 SSH 连接目标"]
         }
 
-        if isConnected(hostId: hostId), let home = resolveHome(hostId: hostId) {
-            return ["connected": true, "homeDir": home]
+        if let current = channel(profile: hostId), current.endpoint == endpoint,
+           masterIsRunning(current), let home = resolveHome(current.socket) {
+            return current.fields.merging(["homeDir": home]) { _, new in new }
+        }
+        retire(profile: hostId)
+
+        // The socket must fit in sockaddr_un, including OpenSSH's temporary suffix.
+        let id = UUID().uuidString
+        let directory = URL(fileURLWithPath: "/tmp/7note-\(id)", isDirectory: true)
+        let sock = directory.appendingPathComponent("socket").path
+        let log = directory.appendingPathComponent("handshake")
+        let ask = directory.appendingPathComponent("ask")
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            return ["connected": false, "error": error.localizedDescription]
+        }
+        var published = false
+        defer {
+            try? fm.removeItem(at: ask)
+            try? fm.removeItem(at: log)
+            if !published { closeSocket(in: directory) }
         }
 
-        let sock = socketPath(for: hostId)
-        closeSocket(hostId)
-
-        let effectivePassword = (password?.isEmpty == false) ? password : loadKeychainPassword(hostId: hostId)
         let (hostArgs, destination) = targetSpec(for: host)
-
-        var args: [String] = [
-            "-M", "-N", "-f",
-            "-o", "ControlMaster=yes",
+        let explicit = password.flatMap { $0.isEmpty ? nil : $0 }
+        // Legacy alias-only passwords are never sent to an unverified target.
+        let saved = explicit == nil ? loadLogin(hostId: hostId) : nil
+        let login = saved?.endpoint == endpoint ? saved : nil
+        var args = [
+            "-M", "-N", "-f", "-E", log.path,
+            "-o", "LogLevel=DEBUG1",
+            "-o", "FingerprintHash=sha256",
             "-o", "ControlPath=\(sock)",
             "-o", "ControlPersist=10m",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-o", "ConnectTimeout=10",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "StrictHostKeyChecking=\(endpoint.strict || login != nil ? "yes" : "accept-new")",
             "-o", "NumberOfPasswordPrompts=1",
         ]
 
         var env = ProcessInfo.processInfo.environment
-        var askPassURL: URL?
-
-        if let pw = effectivePassword, !pw.isEmpty {
-            let scriptURL = FileManager.default.temporaryDirectory.appendingPathComponent("7n_ask_\(UUID().uuidString).sh")
-            let script = "#!/bin/sh\nprintf '%s\\n' \"$SEVENNOTE_SSH_PW\"\n"
-            try? script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
-            askPassURL = scriptURL
-            env["SSH_ASKPASS"] = scriptURL.path
+        if let pw = explicit ?? login?.password {
+            // Askpass may also be invoked by a jump host. Never release a saved
+            // password before the final host and its verified key both match.
+            let script = #"""
+            #!/bin/sh
+            [ "$SSH_ASKPASS_PROMPT" != confirm ] || exit 1
+            /usr/bin/awk '
+              { sub(/\r$/, "") }
+              /^debug1: Authenticating to / { targets++; target = $0 }
+              /^debug1: Server host (key|certificate): / { keys++; key = $6; sub(/,$/, "", key) }
+              END {
+                if (targets != 1 || target != ENVIRON["SEVENNOTE_TARGET"] || keys != 1 ||
+                    length(key) != 50 || key !~ /^SHA256:[A-Za-z0-9+\/]+$/ ||
+                    (ENVIRON["SEVENNOTE_KEY"] != "" && key != ENVIRON["SEVENNOTE_KEY"])) exit 1
+              }
+            ' "$SEVENNOTE_LOG" || exit 1
+            printf '%s\n' "$SEVENNOTE_SSH_PW"
+            """#
+            do {
+                try script.write(to: ask, atomically: true, encoding: .utf8)
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ask.path)
+            } catch {
+                return ["connected": false, "error": error.localizedDescription]
+            }
+            env["SSH_ASKPASS"] = ask.path
             env["SSH_ASKPASS_REQUIRE"] = "force"
             env["DISPLAY"] = env["DISPLAY"] ?? ":0"
+            env["SEVENNOTE_TARGET"] = endpoint.authenticationLine
+            env["SEVENNOTE_LOG"] = log.path
+            env["SEVENNOTE_KEY"] = login?.fingerprint ?? ""
             env["SEVENNOTE_SSH_PW"] = pw
         } else {
             args.append(contentsOf: ["-o", "BatchMode=yes"])
         }
-
-        args.append(contentsOf: hostArgs)
-        args.append(destination)
-
-        let res = runProcess(executable: "/usr/bin/ssh", arguments: args, environment: env, timeout: 15)
-        if let u = askPassURL {
-            try? FileManager.default.removeItem(at: u)
-        }
-
-        if res.exitCode == 0 {
-            guard let home = resolveHome(hostId: hostId) else {
-                closeSocket(hostId)
-                return ["connected": false, "error": "SSH 通道未响应"]
+        args += hostArgs + ["--", destination]
+        let res = runProcess(executable: sshExecutable, arguments: args, environment: env,
+                             timeout: 18, launchesMaster: true)
+        let handshake = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        guard res.exitCode == 0 else {
+            let summary = (handshake + "\n" + res.stderr).split(whereSeparator: \.isNewline)
+                .filter { !$0.hasPrefix("debug") }.suffix(3).joined(separator: "\n")
+            let lower = summary.lowercased()
+            if lower.contains("host key verification failed") || lower.contains("remote host identification has changed") {
+                return ["connected": false, "error": "SSH 主机密钥未通过验证。请先在终端核实目标主机及其指纹，再重新连接。\n" + summary]
             }
-            if let pw = password, !pw.isEmpty, saveToKeychain {
-                saveKeychainPassword(hostId: hostId, password: pw)
-            }
-            return ["connected": true, "homeDir": home]
+            let needsPassword = lower.contains("permission denied") || lower.contains("authentication") || lower.contains("passphrase")
+            return ["connected": false, "needsPassword": needsPassword,
+                    "error": summary.isEmpty ? "SSH 连接失败（退出码 \(res.exitCode)）" : summary]
         }
-
-        let errStr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = errStr.lowercased()
-        let needsPw = lower.contains("permission denied") || lower.contains("authentication") || lower.contains("passphrase")
-        return [
-            "connected": false,
-            "needsPassword": needsPw,
-            "error": errStr.isEmpty ? "SSH 连接失败（退出码 \(res.exitCode)）" : errStr,
-        ]
+        guard let fingerprint = endpoint.fingerprint(log: handshake) else {
+            return ["connected": false, "error": "无法确认 SSH 服务器身份，已停止连接"]
+        }
+        guard let home = resolveHome(sock) else {
+            return ["connected": false, "error": "SSH 通道未响应"]
+        }
+        let channel = Channel(id: id, profile: hostId, endpoint: endpoint,
+                              identity: endpoint.identity(fingerprint: fingerprint), directory: directory)
+        if host.source == "custom" { bindDefaultDirectory(channel) }
+        if let pw = explicit, saveToKeychain {
+            saveLogin(hostId: hostId, login: SavedLogin(endpoint: endpoint, fingerprint: fingerprint, password: pw))
+        }
+        setChannel(channel, profile: hostId)
+        published = true
+        return channel.fields.merging(["homeDir": home]) { _, new in new }
     }
 
     func disconnect(hostId: String) {
@@ -455,66 +586,98 @@ final class SSHManager {
         state.lock.lock()
         defer { state.lock.unlock() }
         state.manualDisconnect = true
-        closeSocket(hostId)
+        retire(profile: hostId)
     }
 
-    private func closeSocket(_ hostId: String) {
-        let sock = socketPath(for: hostId)
-        guard FileManager.default.fileExists(atPath: sock) else { return }
-        _ = runProcess(
-            executable: "/usr/bin/ssh",
-            arguments: ["-O", "exit", "-o", "ControlPath=\(sock)", "placeholder"],
-            timeout: 3
-        )
-        try? FileManager.default.removeItem(atPath: sock)
+    private func retire(profile: String) {
+        guard let old = channel(profile: profile) else { return }
+        setChannel(nil, profile: profile)
+        closeSocket(in: old.directory)
+    }
+
+    private func closeSocket(in directory: URL) {
+        let socket = directory.appendingPathComponent("socket").path
+        if FileManager.default.fileExists(atPath: socket) {
+            _ = runProcess(executable: sshExecutable,
+                           arguments: ["-F", "/dev/null", "-S", socket, "-O", "exit", "placeholder"],
+                           timeout: 3)
+        }
+        try? FileManager.default.removeItem(at: directory)
     }
 
     func disconnectAll() {
-        let tmp = URL(fileURLWithPath: "/tmp")
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: tmp.path) else { return }
-        for item in items where item.hasPrefix("7n_ssh_") {
-            let sock = tmp.appendingPathComponent(item).path
-            _ = runProcess(executable: "/usr/bin/ssh", arguments: ["-O", "exit", "-o", "ControlPath=\(sock)", "placeholder"], timeout: 2)
-            try? FileManager.default.removeItem(atPath: sock)
-        }
+        connectionLock.lock()
+        let profiles = Array(active.keys)
+        connectionLock.unlock()
+        profiles.forEach { disconnect(hostId: $0) }
     }
 
     // MARK: - Remote Shell Execution over Multiplexed Socket
 
-    /// A local ControlMaster may still exist after its network link has failed.
-    func health(hostId: String) -> [String: Bool] {
+    // Called with the profile gate held. An alias can be edited between health
+    // checks. Stop writes to the previous master even before the next check.
+    private func verifiedChannel(profile: String) -> Channel? {
+        guard let current = channel(profile: profile) else { return nil }
+        guard let host = findHost(id: profile), resolve(host) == current.endpoint else {
+            retire(profile: profile)
+            return nil
+        }
+        return current
+    }
+
+    func health(hostId: String) -> [String: Any] {
         let state = gate(for: hostId)
         state.lock.lock()
         defer { state.lock.unlock() }
         if state.manualDisconnect { return ["connected": false, "manualDisconnect": true] }
-        let res = runRemoteCommand(hostId: hostId, remoteShell: "printf 7note-ok", timeout: 5)
-        return ["connected": res.exitCode == 0 && res.stdout.hasSuffix("7note-ok")]
+        guard let current = verifiedChannel(profile: hostId) else { return ["connected": false] }
+        let res = runRemoteCommand(hostId: current.id, remoteShell: "printf 7note-ok", timeout: 5)
+        guard res.exitCode == 0, res.stdout.hasSuffix("7note-ok") else {
+            retire(profile: hostId)
+            return ["connected": false]
+        }
+        return current.fields
+    }
+
+    private func useMaster(_ socket: String, command: String, input: Data? = nil, timeout: TimeInterval) -> ProcessResult {
+        guard FileManager.default.fileExists(atPath: socket) else { return .disconnected }
+        // No implicit fallback to user configuration or a different master.
+        return runProcess(
+            executable: sshExecutable,
+            arguments: [
+                "-F", "/dev/null", "-S", socket,
+                "-o", "ControlMaster=no",
+                "-o", "ProxyCommand=false",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=8",
+                "placeholder", command,
+            ],
+            stdinData: input, timeout: timeout
+        )
+    }
+
+    private func resolveHome(_ socket: String) -> String? {
+        let result = useMaster(socket, command: "printf '%s' \"$HOME\"", timeout: 6)
+        let path = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.exitCode == 0 && path.hasPrefix("/") ? path : nil
     }
 
     private func runRemoteCommand(
         hostId: String,
         remoteShell: String,
         stdinData: Data? = nil,
+        writing: Bool = false,
         timeout: TimeInterval = 12
     ) -> ProcessResult {
-        let sock = socketPath(for: hostId)
-        guard FileManager.default.fileExists(atPath: sock) else {
-            return ProcessResult(exitCode: 255, stdoutData: Data(), stderr: "未连接到远程主机")
+        guard let current = channel(handle: hostId) else { return .disconnected }
+        if writing {
+            let state = gate(for: current.profile)
+            state.lock.lock()
+            defer { state.lock.unlock() }
+            guard verifiedChannel(profile: current.profile)?.id == hostId else { return .disconnected }
         }
-        return runProcess(
-            executable: "/usr/bin/ssh",
-            arguments: [
-                "-o", "ControlPath=\(sock)",
-                "-o", "ControlMaster=no",
-                "-o", "ProxyCommand=false",
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=8",
-                "placeholder",
-                remoteShell,
-            ],
-            stdinData: stdinData,
-            timeout: timeout
-        )
+        let result = useMaster(current.socket, command: remoteShell, input: stdinData, timeout: timeout)
+        return isCurrent(current.id) ? result : .disconnected
     }
 
     private func shQuote(_ s: String) -> String {
@@ -532,8 +695,9 @@ final class SSHManager {
     func runRemoteJSON(hostId: String, script: String, payload: [String: Any],
                        timeout: TimeInterval) throws -> [String: Any] {
         let input = try JSONSerialization.data(withJSONObject: payload)
+        let op = payload["op"] as? String
         let res = runRemoteCommand(hostId: hostId, remoteShell: "python3 -I -B -X utf8 -c \(shQuote(script))",
-                                   stdinData: input, timeout: timeout)
+                                   stdinData: input, writing: op == "write" || op == "create", timeout: timeout)
         guard res.exitCode == 0 else {
             let message = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw RemoteError(message: message.isEmpty ? "远程执行失败（\(res.exitCode)）" : message,
@@ -542,14 +706,8 @@ final class SSHManager {
         guard let result = try? JSONSerialization.jsonObject(with: res.stdoutData) as? [String: Any] else {
             throw RemoteError(message: "无法解析服务器响应，请检查远程 Python 3 环境", disconnected: false)
         }
+        guard isCurrent(hostId) else { throw RemoteError(message: ProcessResult.disconnected.stderr, disconnected: true) }
         return result
-    }
-
-    func resolveHome(hostId: String) -> String? {
-        let res = runRemoteCommand(hostId: hostId, remoteShell: "printf '%s' \"$HOME\"", timeout: 6)
-        guard res.exitCode == 0 else { return nil }
-        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return out.isEmpty ? nil : out
     }
 
     /// Lists only subdirectories and Markdown files (.md/.markdown/.mdown/.mkd) in remotePath.
@@ -710,11 +868,8 @@ final class SSHManager {
             if not os.access(path, os.W_OK):
                 raise PermissionError('远程文件没有写权限')
             current = digest(src)
-            revision = request.get('expectedRevision')
-            expected = request.get('expectedMtime')
-            if (revision is not None and current != revision) or (
-                revision is None and not request.get('force') and expected and int(s.st_mtime) != expected
-            ):
+            # Explicit overwrite still requires the exact bytes the user reviewed.
+            if current != request.get('expectedRevision'):
                 return dict(saved=False, conflict=True, revision=current, remoteMtime=int(s.st_mtime))
             raw = request['content'].encode('utf-8')
             new_revision = hashlib.sha256(raw).hexdigest()
@@ -726,7 +881,10 @@ final class SSHManager {
                     restore_permissions(fd, out, s)
                     os.fsync(out)
                     written = os.fstat(out)
-                if stamp(os.lstat(path)) != stamp(s):
+                # An external editor may not honor flock, and some filesystems
+                # have coarse timestamps. Recheck the bytes after staging.
+                src.seek(0)
+                if digest(src) != current or stamp(os.lstat(path)) != stamp(s):
                     other = read(path)
                     if 'error' in other:
                         return dict(saved=False, **other)
@@ -747,6 +905,17 @@ final class SSHManager {
     if op == 'check':
         result = dict(ok=True, files={p: read(p) for p in request['paths']},
                       images={p: read(p, image=True) for p in request['images']})
+    elif op == 'create':
+        try:
+            # Atomically refuse existing files, including dangling symlinks.
+            path = request['path']
+            with open(path, 'xb') as f:
+                result = dict(ok=True, remotePath=path, title=os.path.basename(path),
+                              mtime=int(os.fstat(f.fileno()).st_mtime))
+        except FileExistsError:
+            result = dict(ok=False, error='同名文件已存在')
+        except (ValueError, OSError) as exc:
+            result = dict(ok=False, error=str(exc))
     elif op == 'write':
         try:
             result = write(request['path'])
@@ -808,36 +977,19 @@ final class SSHManager {
         return result
     }
 
-    func statRemoteFile(hostId: String, remotePath: String) -> [String: Any] {
-        fileCommand(hostId: hostId, ["op": "stat", "path": remotePath])
-    }
-
     func writeRemoteFile(hostId: String, remotePath: String, content: String,
-                         expectedMtime: Int?, force: Bool, expectedRevision: String? = nil) -> [String: Any] {
-        var payload: [String: Any] = ["op": "write", "path": remotePath, "content": content, "force": force]
-        payload["expectedMtime"] = expectedMtime
-        payload["expectedRevision"] = expectedRevision
-        return fileCommand(hostId: hostId, payload)
+                         expectedRevision: String) -> [String: Any] {
+        fileCommand(hostId: hostId, ["op": "write", "path": remotePath, "content": content,
+                                     "expectedRevision": expectedRevision])
     }
 
     func createRemoteFile(hostId: String, dirPath: String, fileName: String) -> [String: Any] {
+        guard !fileName.isEmpty, !fileName.contains("/") else {
+            return ["ok": false, "error": "文件名无效"]
+        }
         let cleanName = fileName.hasSuffix(".md") ? fileName : "\(fileName).md"
         let fullPath = (dirPath as NSString).appendingPathComponent(cleanName)
-        let q = shQuote(fullPath)
-        let cmd = """
-        p=\(q)
-        if [ -e "$p" ]; then echo "__EXISTS__"; exit 2; fi
-        : > "$p" && (stat -c %Y -- "$p" 2>/dev/null || stat -f %m -- "$p" 2>/dev/null || echo 0)
-        """
-        let res = runRemoteCommand(hostId: hostId, remoteShell: cmd, timeout: 8)
-        if res.exitCode == 2 {
-            return ["ok": false, "error": "同名文件已存在"]
-        }
-        guard res.exitCode == 0 else {
-            return ["ok": false, "error": res.stderr.isEmpty ? "无法创建远程文件" : res.stderr]
-        }
-        let mtime = Int(res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        return ["ok": true, "remotePath": fullPath, "title": cleanName, "mtime": mtime]
+        return fileCommand(hostId: hostId, ["op": "create", "path": fullPath])
     }
 
     // MARK: - Remote images
@@ -895,6 +1047,7 @@ final class SSHManager {
     // MARK: - Subprocess Helper
 
     private struct ProcessResult {
+        static let disconnected = ProcessResult(exitCode: 255, stdoutData: Data(), stderr: "SSH 连接已失效，请重新连接并确认服务器身份")
         let exitCode: Int32
         let stdoutData: Data
         let stderr: String
@@ -906,7 +1059,8 @@ final class SSHManager {
         arguments: [String],
         environment: [String: String]? = nil,
         stdinData: Data? = nil,
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        launchesMaster: Bool = false
     ) -> ProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -917,8 +1071,15 @@ final class SSHManager {
 
         let outPipe = Pipe()
         let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        // A long-lived ProxyJump helper can inherit stderr. For the master,
+        // use its private -E log and wait for the foreground process only.
+        if launchesMaster {
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+        } else {
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+        }
 
         var inPipe: Pipe?
         if stdinData != nil {
@@ -930,10 +1091,13 @@ final class SSHManager {
         var outData = Data()
         var errData = Data()
         let group = DispatchGroup()
+        group.enter()
+        proc.terminationHandler = { _ in group.leave() }
 
         do {
             try proc.run()
         } catch {
+            group.leave()
             return ProcessResult(exitCode: -1, stdoutData: Data(), stderr: error.localizedDescription)
         }
 
@@ -948,16 +1112,17 @@ final class SSHManager {
             }
         }
 
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+        if !launchesMaster {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
         }
 
         let waitRes = group.wait(timeout: .now() + timeout)
@@ -973,6 +1138,14 @@ final class SSHManager {
 
 /// Serves remote SSH images over `remoteimg://file?host=<id>&path=<encodedPath>` without persisting response bodies.
 final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let exportHost: String?
+    private let validate: ((Data) -> Bool)?
+
+    init(exportHost: String? = nil, validate: ((Data) -> Bool)? = nil) {
+        self.exportHost = exportHost
+        self.validate = validate
+    }
+
     // WebKit can cancel a task when the tab changes or an image version updates.
     // Both delegate callbacks and all response callbacks are on the main thread.
     private var pending = Set<ObjectIdentifier>()
@@ -991,6 +1164,7 @@ final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
         guard let reqURL = urlSchemeTask.request.url,
               let comps = URLComponents(url: reqURL, resolvingAgainstBaseURL: false),
               let hostId = comps.queryItems?.first(where: { $0.name == "host" })?.value,
+              exportHost == nil || exportHost == hostId,
               let path = comps.queryItems?.first(where: { $0.name == "path" })?.value else {
             urlSchemeTask.didFailWithError(URLError(.badURL))
             return
@@ -999,11 +1173,13 @@ final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
         let id = ObjectIdentifier(urlSchemeTask)
         pending.insert(id)
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: path)
+            let result = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: path).flatMap {
+                self.validate?($0.data) == false ? nil : $0
+            }
             DispatchQueue.main.async {
                 guard self.pending.contains(id) else { return }
                 defer { self.pending.remove(id) }
-                guard let fetched = result, let mime = Self.mimeMap[fetched.ext],
+                guard SSHManager.shared.isCurrent(hostId), let fetched = result, let mime = Self.mimeMap[fetched.ext],
                       let resp = HTTPURLResponse(url: reqURL, statusCode: 200, httpVersion: nil, headerFields: [
                         "Content-Type": mime, "Content-Length": String(fetched.data.count), "Cache-Control": "no-store"
                       ]) else {

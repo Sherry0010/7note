@@ -80,6 +80,51 @@ class RemoteFiles(unittest.TestCase):
         self.assertTrue(self.note.is_symlink())
         self.assertEqual(target.read_bytes(), '文档\r\n'.encode())
 
+    def test_write_requires_digest_even_for_explicit_overwrite(self):
+        original = self.note.read_bytes()
+        for force in (False, True):
+            res = self.rpc('write', expectedMtime=int(self.note.stat().st_mtime), force=force, content='stale')
+            self.assertTrue(res['conflict'])
+            self.assertEqual(res['revision'], hashlib.sha256(original).hexdigest())
+            self.assertEqual(self.note.read_bytes(), original)
+
+    def test_external_edit_during_staging(self):
+        # Inject a write immediately after flushing the temporary file, then
+        # simulate a filesystem whose metadata cannot distinguish the change.
+        hook = textwrap.dedent('''\
+            import os
+            flush = os.fsync
+            def external_edit(fd):
+                flush(fd)
+                with open(request['path'], 'wb') as other:
+                    other.write('外改\\r\\n'.encode())
+                globals()['stamp'] = lambda _: ()
+            os.fsync = external_edit
+        ''')
+        revision = self.rpc('read')['revision']
+        result = json.loads(run(hook + script('fileScript'), dict(
+            op='write', path=str(self.note), expectedRevision=revision, content='editor')))
+        self.assertTrue(result['conflict'])
+        self.assertEqual(result['revision'], hashlib.sha256(self.note.read_bytes()).hexdigest())
+        self.assertEqual(self.note.read_bytes(), '外改\r\n'.encode())
+        self.assertFalse(list(self.note.parent.glob('.7note-*')))
+
+    def test_create_is_exclusive(self):
+        original = self.note.read_bytes()
+        self.assertFalse(self.rpc('create')['ok'])
+        self.assertEqual(self.note.read_bytes(), original)
+        self.note.unlink()
+        other = self.note.with_name('another.md')
+        self.note.symlink_to(other)
+        self.assertFalse(self.rpc('create')['ok'])
+        self.assertFalse(other.exists())
+        self.note.unlink()
+        created = self.rpc('create')
+        self.assertTrue(created['ok'])
+        self.assertEqual(created['title'], self.note.name)
+        self.assertEqual(created['remotePath'], str(self.note))
+        self.assertEqual(self.note.read_bytes(), b'')
+
     def test_image_refresh(self):
         path = self.note.with_suffix('.png')
         path.write_bytes(b'\x89PNG\x00\n1')

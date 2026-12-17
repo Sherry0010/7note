@@ -1,7 +1,6 @@
-import CryptoKit
 import Foundation
 
-/// Hosts own their history. Only the connection alias travels in the bridge key.
+/// Hosts own their history. The bridge key uses a short-lived connection handle.
 /// On the server the absolute path identifies a document across SSH aliases.
 struct RemoteVersionStore {
     typealias Row = [String: Any]
@@ -18,55 +17,30 @@ struct RemoteVersionStore {
         NSError(domain: "7note.remoteVersions", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    func handle(_ request: Row, legacy: VersionStore) throws -> Row {
-        guard let key = request["key"] as? String, key.hasPrefix("ssh:"),
-              let split = key.dropFirst(4).firstIndex(of: ":"),
-              let host = key.dropFirst(4).prefix(while: { $0 != ":" }).removingPercentEncoding, !host.isEmpty,
-              let op = request["op"] as? String, ["list", "documents", "read", "create", "migrate"].contains(op)
+    static func reference(for key: String) -> (channel: String, prefix: String, path: String)? {
+        guard key.hasPrefix("ssh:"), let split = key.dropFirst(4).firstIndex(of: ":"),
+              let channel = String(key[..<split].dropFirst(4)).removingPercentEncoding, !channel.isEmpty
+        else { return nil }
+        return (channel, String(key[...split]), String(key[key.index(after: split)...]))
+    }
+
+    func handle(_ request: Row) throws -> Row {
+        guard let key = request["key"] as? String, let remote = Self.reference(for: key),
+              let op = request["op"] as? String, ["list", "documents", "read", "create"].contains(op)
         else { throw Self.error("无效的 SSH 版本请求") }
 
-        let prefix = String(key[...split])
-        let path = String(key[key.index(after: split)...])
-        let backupPath = request["backupPath"] as? String ?? "~/Desktop/CODEX/7note/backup"
-
-        func send(_ action: String, path: String, values: Row = [:]) throws -> Row {
-            var payload = values
-            payload["op"] = action
-            payload["path"] = path
-            payload["backupPath"] = backupPath
-            let reply = try transport(host, Self.script, payload, 30)
-            if let message = reply["error"] as? String { throw Self.error(message) }
-            return reply
-        }
-
-        if op == "migrate" {
-            let rows = try legacy.legacyVersions(prefix: prefix)
-            let prepared = try send("prepare", path: "", values: ["ids": rows.compactMap { $0["id"] as? String }])
-            guard let pending = prepared["pending"] as? [String] else { throw Self.error("无法读取服务器迁移记录") }
-            let ids = Set(pending)
-            var count = 0
-            for var row in rows {
-                guard let id = row["id"] as? String, ids.contains(id),
-                      let oldKey = row.removeValue(forKey: "key") as? String else { continue }
-                let original = try legacy.handle(["op": "read", "key": oldKey, "id": id])
-                guard let content = original["content"] as? String else { throw Self.error("旧版本正文损坏") }
-                let digest = SHA256.hash(data: Data(content.utf8)).map { String(format: "%02x", $0) }.joined()
-                row["content"] = content
-                row["expectedDigest"] = digest
-                let result = try send("import", path: String(oldKey.dropFirst(prefix.count)), values: row)
-                guard result["digest"] as? String == digest else { throw Self.error("服务器迁移校验失败") }
-                if result["skipped"] as? Bool == false { count += 1 }
-            }
-            return ["migrated": count]
-        }
-
-        var result = try send(op, path: path, values: request)
+        var payload = request
+        payload.removeValue(forKey: "key")
+        payload["path"] = remote.path
+        payload["backupPath"] = request["backupPath"] as? String ?? "~/Desktop/CODEX/7note/backup"
+        var result = try transport(remote.channel, Self.script, payload, 30)
+        if let message = result["error"] as? String { throw Self.error(message) }
         if let docs = result["documents"] as? [Row] {
             result["documents"] = docs.compactMap { doc -> Row? in
                 guard let path = doc["path"] as? String, path.hasPrefix("/") else { return nil }
                 var mapped = doc
                 mapped.removeValue(forKey: "path")
-                mapped["key"] = prefix + path
+                mapped["key"] = remote.prefix + path
                 return mapped
             }
         }
@@ -158,7 +132,7 @@ def all_docs():
         if re.fullmatch('[0-9a-f]{64}', directory.name):
             yield directory, metadata(directory)
 
-def prune(directory, rows, new):
+def prune(directory, rows, new, now):
     # Build the retention plan before writing anything. A protected snapshot
     # keeps its bytes alive even if another path referred to them temporarily.
     limits = request.get('limits', {})
@@ -171,9 +145,9 @@ def prune(directory, rows, new):
     expired = []
     for other, _ in all_docs():
         auto_count = 0
-        current = [new] + rows if other == directory else sorted(records(other), key=order, reverse=True)
+        current = sorted([new] + rows if other == directory else records(other), key=order, reverse=True)
         for row in current:
-            age = new['createdAt'] - row['createdAt']
+            age = now - row['createdAt']
             auto = row['kind'] in automatic
             if auto:
                 auto_count += 1
@@ -194,12 +168,13 @@ def prune(directory, rows, new):
             refs.clear()
             if used <= budget:
                 break
+    # A late original must never evict a newer snapshot, even across documents sharing a blob.
+    if 'before' in request and (used > budget or any(order(row) >= order(new) for _, row in expired)):
+        return None
     require(used <= budget, '服务器备份空间不足，请提高容量上限')
     return expired, [key for key, refs in files.items() if not refs]
 
 def handle():
-    if op == 'prepare':
-        return {'pending':[i for i in request['ids'] if not (receipts/valid_id(i)).exists()]}
     if op == 'documents':
         docs = []
         for directory, info in all_docs():
@@ -223,7 +198,7 @@ def handle():
         require(digest(data) == row['digest'], '备份内容校验失败，无法恢复')
         return {'content':data.decode('utf-8'), 'version':public(row)}
 
-    require(op in ('create', 'import'))
+    require(op == 'create')
     kind = request['kind']
     require(kind in automatic + protected + ('manual',), '无效的版本类型')
     data = request['content'].encode('utf-8')
@@ -233,40 +208,46 @@ def handle():
     versions = folder(directory/'versions')
     if not info.exists():
         atomic(info, {'path':path, 'title':request.get('title') or os.path.basename(path)})
-    importing = op == 'import'
     existing = None
-    if importing:
-        require(key == request['expectedDigest'], '迁移正文校验失败')
-        identifier = valid_id(request['id'])
-        created = int(request['createdAt'])
-        existing = next((r for r in rows if r['id'] == identifier), None)
-        require(not existing or existing['digest'] == key, '旧版本标识冲突')
-    else:
-        identifier = str(uuid.uuid4())
-        created = int(time.time()*1000)
-        if rows:
-            created = max(created, rows[0]['createdAt']+1)
-            if kind in automatic and rows[0]['digest'] == key:
-                existing = rows[0]
+    identifier = str(uuid.uuid4())
+    created = int(time.time()*1000)
+    if rows:
+        created = max(created, rows[0]['createdAt']+1)
+        if kind in automatic and rows[0]['digest'] == key:
+            existing = rows[0]
+    now = created
+    if request.get('retry') is True and rows:
+        # A newer snapshot may have committed in another window or lost its reply.
+        request.setdefault('before', rows[0]['createdAt'])
+    if 'before' in request:
+        # A delayed snapshot belongs before the first successful later snapshot.
+        before = request['before']
+        require(kind in automatic and type(before) is int and rows and 0 < before <= rows[0]['createdAt'])
+        created = before - 1
+        existing = existing or next((r for r in rows if r['createdAt'] == created
+                                     and r['kind'] == kind and r['digest'] == key), None)
     row = existing or dict(id=identifier, createdAt=created, kind=kind, name=request.get('name',''),
                            note=request.get('note',''), bytes=len(data), digest=key,
                            sequence=max((r['sequence'] for r in rows), default=0)+1)
-    expired, unused = ([], []) if existing or importing else prune(directory, rows, row)
+    plan = ([], []) if existing else prune(directory, rows, row, now)
+    if plan is None:
+        return {'version':public(rows[0]), 'skipped':True, 'digest':rows[0]['digest']}
+    expired, unused = plan
     if not blob.exists() or checked(blob) != data:
         atomic(blob, data)
     require(digest(checked(blob)) == key, '服务器快照写入校验失败')
     if not existing:
         atomic(versions/version_filename(row), row)
-    if importing:
-        # Keep migration receipts after expiry, so reconnect never resurrects pruned history.
-        atomic(receipts/identifier, key.encode('ascii'))
     for file, _ in expired:
         file.unlink()
     for old in unused:
         file = snapshot(old)
         if file.exists() and digest(checked(file)) == old:
             file.unlink()
-    return {'version':public(row), 'skipped':bool(existing), 'digest':key}
+    answer = {'version':public(row), 'skipped':bool(existing), 'digest':key}
+    if 'before' in request:
+        answer['latest'] = public(rows[0])
+    return answer
 
 try:
     raw = request['backupPath']
@@ -285,7 +266,7 @@ try:
                 '目录中已有同名数据，请指定独立的服务器备份目录')
         atomic(marker, b'7note')
     require(checked(marker) == b'7note')
-    documents, snapshots, receipts = (folder(root/name) for name in ('documents','snapshots','imports'))
+    documents, snapshots = folder(root/'documents'), folder(root/'snapshots')
     answer = handle()
 except (OSError, ValueError, KeyError, TypeError) as exc:
     answer = {'error':'SSH 版本备份失败：' + str(exc)}

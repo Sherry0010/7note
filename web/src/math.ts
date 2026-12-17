@@ -1,4 +1,4 @@
-import { type Editor, InputRule, Node } from '@tiptap/core';
+import { type Command, type Editor, InputRule, Node } from '@tiptap/core';
 import katex from 'katex';
 
 export function renderKatexHTML(latex: string, displayMode: boolean): string {
@@ -485,6 +485,20 @@ export const InlineMath = Node.create({
   },
 });
 
+function standaloneMathMarker({ $from, empty }: Editor['state']['selection'], marker = '$$'): boolean {
+  const paragraph = $from.parent;
+  return empty && paragraph.type.name === 'paragraph' && $from.parentOffset === paragraph.content.size &&
+    paragraph.content.size === marker.length && paragraph.textContent === marker;
+}
+
+const replaceMathMarker: Command = ({ state, tr }) => {
+  const type = state.schema.nodes.blockMath;
+  if (!type) return false;
+  const { $from } = state.selection;
+  tr.replaceWith($from.before(), $from.after(), type.create({ latex: '' }));
+  return true;
+};
+
 /** Display/Block LaTeX math node ($$...$$ and \[...\]) with lossless Markdown round-trip and click-to-edit popover */
 export const BlockMath = Node.create({
   name: 'blockMath',
@@ -588,19 +602,10 @@ export const BlockMath = Node.create({
     return [
       new InputRule({
         find: /^\$\$\s$/,
-        handler: ({ state, chain }) => {
-          const { $from } = state.selection;
-          if ($from.parent.type.name !== 'paragraph') return null;
-          const from = $from.before($from.depth);
-          const to = $from.after($from.depth);
-          const nodeType = state.schema.nodes[this.name];
-          if (!nodeType) return null;
-          chain()
-            .command(({ tr }) => {
-              tr.replaceWith(from, to, nodeType.create({ latex: '' }));
-              return true;
-            })
-            .run();
+        handler: ({ state, commands, match }) => {
+          // Tiptap passes a draft state that already includes the typed space.
+          if (!this.editor.state.selection.empty || !standaloneMathMarker(state.selection, match[0])) return null;
+          if (!commands.command(replaceMathMarker)) return null;
         },
       }),
     ];
@@ -608,23 +613,7 @@ export const BlockMath = Node.create({
 
   addKeyboardShortcuts() {
     return {
-      Enter: ({ editor }) => {
-        const { $from, empty } = editor.state.selection;
-        if (!empty || $from.parent.type.name !== 'paragraph') return false;
-        if ($from.parent.textContent.trim() !== '$$') return false;
-        const from = $from.before($from.depth);
-        const to = $from.after($from.depth);
-        const nodeType = editor.state.schema.nodes[this.name];
-        if (!nodeType) return false;
-        editor
-          .chain()
-          .command(({ tr }) => {
-            tr.replaceWith(from, to, nodeType.create({ latex: '' }));
-            return true;
-          })
-          .run();
-        return true;
-      },
+      Enter: ({ editor }) => standaloneMathMarker(editor.state.selection) && editor.commands.command(replaceMathMarker),
     };
   },
 

@@ -1,7 +1,7 @@
 import type { MarkdownToken } from '@tiptap/core';
 import { extractAbsorbedBlankLines, MarkdownManager } from '@tiptap/markdown';
 
-const markdown = new MarkdownManager().instance;
+export const markdown = new MarkdownManager().instance;
 
 // Marked absorbs some trailing whitespace into headings and other blocks.
 // Use the same token boundaries as Tiptap's Markdown parser.

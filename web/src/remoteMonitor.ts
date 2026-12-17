@@ -1,9 +1,9 @@
 import { isNativeApp, nativeBridge, type RemoteStatus } from './bridge';
-import type { NoteTab } from './types';
+import type { Connection, NoteTab } from './types';
 import { sshDefaults, type SSHSettings } from './sshSettings';
 
 type Phase = 'online' | 'offline' | 'connecting' | 'stopped';
-interface Host {
+interface Host extends Connection {
   phase: Phase;
   healthAt: number;
   reconnectAt: number;
@@ -75,11 +75,25 @@ export class RemoteMonitor {
 
   phase(id: string): Phase { return this.hosts.get(id)?.phase ?? 'stopped'; }
 
-  set(id: string, phase: Phase, attempt = 0): void {
+  // A host list can arrive after a health check has replaced one of its channels.
+  trackConnections(): (id: string) => boolean {
+    const snapshot = new Map(this.hosts);
+    return id => snapshot.get(id) === this.hosts.get(id);
+  }
+
+  connection(id: string): Connection | undefined {
+    const host = this.hosts.get(id);
+    return host?.phase === 'online' ? host : undefined;
+  }
+
+  set(id: string, phase: Phase, attempt = 0, binding?: Connection): void {
+    if (phase === 'online' && (!binding?.identity || !binding.connectionId)) phase = 'stopped';
     const previous = this.hosts.get(id);
-    if (previous?.phase === phase && phase !== 'connecting') return;
+    if (previous?.phase === phase && phase !== 'connecting' &&
+        (phase !== 'online' || previous.connectionId === binding?.connectionId)) return;
     const now = Date.now();
     const host: Host = {
+      identity: binding?.identity, connectionId: binding?.connectionId,
       phase, attempt, checking: false, polling: false, imagesAt: 0,
       healthAt: now + this.settings.healthSeconds * 1000,
       reconnectAt: now + ([0, 3000, 10000, 30000][attempt] ?? 60000),
@@ -94,7 +108,7 @@ export class RemoteMonitor {
     const attempt = this.hosts.get(id);
     const res = await nativeBridge.sshConnect({hostId: id, automatic: true}).catch(() => null);
     if (this.hosts.get(id) !== attempt) return;
-    if (res?.connected) this.set(id, 'online');
+    if (res?.connected) this.set(id, 'online', 0, res);
     else if (res?.manualDisconnect || res?.needsPassword) this.set(id, 'stopped');
     else this.set(id, 'offline', host.attempt + 1);
   }
@@ -108,6 +122,7 @@ export class RemoteMonitor {
       host.checking = false;
       host.healthAt = Date.now() + this.settings.healthSeconds * 1000;
       if (!result?.connected) this.set(id, result?.manualDisconnect ? 'stopped' : 'offline');
+      else if (host.connectionId !== result.connectionId) this.set(id, 'online', 0, result);
     });
   }
 
@@ -134,7 +149,10 @@ export class RemoteMonitor {
     if (!id || tab !== this.events.active()) return;
     const paths = this.events.paths();
     if (!paths.length) return;
-    const result = await nativeBridge.sshCheckFiles(id, [], paths);
+    const binding = tab.remote?.connectionId;
+    if (!binding || binding !== this.connection(id)?.connectionId) return;
+    const result = await nativeBridge.sshCheckFiles(binding, [], paths);
+    if (tab.remote?.connectionId !== binding) return;
     if (result?.ok && this.events.active() === tab && tab.remote?.hostId === id) this.applyImages(result.images);
     else if (!result?.ok) this.verify(id);
   }
@@ -146,13 +164,13 @@ export class RemoteMonitor {
   }
 
   private async poll(id: string, host: Host): Promise<void> {
-    if (host.polling || host.phase !== 'online') return;
+    if (host.polling || host.phase !== 'online' || !host.connectionId) return;
     const active = this.events.active();
     const now = Date.now();
-    const due = this.events.tabs().filter(t => t.remote?.hostId === id && !t.awaitingRemote &&
+    const due = this.events.tabs().filter(t => t.remote?.hostId === id && t.remote.connectionId === host.connectionId && !t.awaitingRemote &&
       this.watches(t) && (this.due.get(t) ?? 0) <= now);
     const refs = due.map(tab => ({ tab, remote: tab.remote!, revision: tab.remote!.revision }));
-    const canCheckImages = active?.remote?.hostId === id && !active.awaitingRemote &&
+    const canCheckImages = active?.remote?.hostId === id && active.remote.connectionId === host.connectionId && !active.awaitingRemote &&
       this.settings.images && now >= host.imagesAt;
     const images = canCheckImages ? this.events.paths() : [];
     if (canCheckImages) host.imagesAt = now + this.settings.imageSeconds * 1000;
@@ -161,7 +179,7 @@ export class RemoteMonitor {
       (tab === active ? this.settings.activeSeconds : this.settings.backgroundSeconds));
     host.polling = true;
     try {
-      const result = await nativeBridge.sshCheckFiles(id, [...new Set(refs.map(r => r.remote.remotePath))], images);
+      const result = await nativeBridge.sshCheckFiles(host.connectionId, [...new Set(refs.map(r => r.remote.remotePath))], images);
       if (host !== this.hosts.get(id)) return;
       if (!result?.ok) {
         this.verify(id);

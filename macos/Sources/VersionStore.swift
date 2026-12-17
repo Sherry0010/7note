@@ -22,17 +22,6 @@ final class VersionStore {
         if let db { sqlite3_close(db) }
     }
 
-    /// Read legacy SSH rows on the version queue. Never initialize a local
-    /// backup directory solely because a server connected.
-    func legacyVersions(prefix: String) throws -> [[String: Any]] {
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("history.sqlite").path) else { return [] }
-        try connect()
-        return try query("""
-            SELECT doc AS key, title, \(fields) FROM versions
-            WHERE instr(doc, ?) = 1 ORDER BY rowid
-            """, [prefix])
-    }
-
     func handle(_ payload: [String: Any]) throws -> [String: Any] {
         guard let op = payload["op"] as? String else { throw Failure.invalid }
         try connect()
@@ -71,7 +60,7 @@ final class VersionStore {
 
     private func create(_ key: String, _ payload: Row) throws -> Row {
         guard let content = payload["content"] as? String, let kind = payload["kind"] as? String,
-              ["initial", "auto", "manual", "beforeRestore", "restore"].contains(kind) else { throw Failure.invalid }
+              ["initial", "auto", "manual", "beforeRestore", "restore", "beforeOverwrite", "beforeReload"].contains(kind) else { throw Failure.invalid }
         let data = Data(content.utf8)
         let digest = Self.hash(data)
         let url = try snapshotURL(digest)
@@ -82,14 +71,17 @@ final class VersionStore {
         do {
             let version: Row
             let skipped: Bool
-            if (kind == "auto" || kind == "initial"),
-               var latest = try query("SELECT \(fields), digest FROM versions WHERE doc=? ORDER BY rowid DESC LIMIT 1", [key]).first,
+            let name = payload["name"] as? String ?? ""
+            let protective = kind == "manual" && payload["beforeOrganize"] as? Bool == true
+            let matching = protective ? "AND kind='manual' AND name=? AND digest=?" : ""
+            if (kind == "auto" || kind == "initial" || protective),
+               var latest = try query("SELECT \(fields), digest FROM versions WHERE doc=? \(matching) ORDER BY rowid DESC LIMIT 1",
+                                      protective ? [key, name, digest] : [key]).first,
                latest.removeValue(forKey: "digest") as? String == digest {
                 version = latest
                 skipped = true
             } else {
                 let id = UUID().uuidString
-                let name = payload["name"] as? String ?? ""
                 let note = payload["note"] as? String ?? ""
                 try query("""
                     INSERT INTO versions(id, doc, title, createdAt, kind, name, note, digest, bytes)
@@ -121,12 +113,12 @@ final class VersionStore {
         }
         let days = limit("days", 30)
         let maxBytes = limit("mb", 2048) * 1024 * 1024
-        // Legacy SSH originals remain available for migration and verification.
+        // Never evict old SSH rows during local retention, including blobs shared with local notes.
         let scope = preserveSSH ? "substr(doc, 1, 4) <> 'ssh:'" : "1"
         let expired = try query("""
             DELETE FROM versions WHERE \(scope) AND (
                 (kind IN ('initial', 'auto') AND createdAt < ?) OR
-                (kind IN ('beforeRestore', 'restore') AND createdAt < ?) OR
+                (kind IN ('beforeRestore', 'restore', 'beforeOverwrite', 'beforeReload') AND createdAt < ?) OR
                 rowid IN (SELECT rowid FROM versions WHERE doc=? AND kind IN ('initial', 'auto')
                           ORDER BY rowid DESC LIMIT -1 OFFSET ?))
             RETURNING digest

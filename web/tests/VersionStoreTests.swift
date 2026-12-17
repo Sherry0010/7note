@@ -93,6 +93,19 @@ struct VersionStoreTests {
         try create(c, bigger + "!", "auto", ["mb": 1])
         check(try list(c).count == 2 && files().count == 3, "evict oldest unprotected bytes first")
         check(try read(b, id)["content"] as? String == body, "old manual still intact")
+        let organize: Row = ["op":"create", "kind":"manual", "key":"local:/plan.md", "name":"整理图片前",
+                             "content":"![a](photo.png)", "beforeOrganize":true]
+        _ = try store.handle(organize)
+        let duplicate = try store.handle(organize)
+        check(try duplicate["skipped"] as? Bool == true && list("local:/plan.md").count == 1,
+              "retrying the same organization reuses the protected snapshot")
+        var different = organize
+        different["content"] = "updated"
+        _ = try store.handle(different)
+        different.removeValue(forKey:"beforeOrganize")
+        _ = try store.handle(different)
+        check(try list("local:/plan.md").count == 3, "changed text and explicit manual versions stay distinct")
+        check(try store.handle(organize)["skipped"] as? Bool == true, "intervening records do not defeat retry deduplication")
         let blocked = root.appendingPathComponent("blocked", isDirectory: true)
         try fm.createDirectory(at: blocked, withIntermediateDirectories: true)
         try Data().write(to: blocked.appendingPathComponent("snapshots"))

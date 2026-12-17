@@ -1,13 +1,17 @@
-import { Editor, Extension, InputRule, Mark } from '@tiptap/core';
+import { markImport } from './imageReferences';
+import { Editor, Extension, InputRule, type JSONContent, Mark, type MarkdownRendererHelpers } from '@tiptap/core';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
+import Heading from '@tiptap/extension-heading';
 import Image from '@tiptap/extension-image';
+import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
 import { Placeholder } from '@tiptap/extensions';
 import { Markdown } from '@tiptap/markdown';
+import type { Slice } from '@tiptap/pm/model';
 import { closeHistory } from '@tiptap/pm/history';
-import { EditorState, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { EditorState, Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import { common, createLowlight } from 'lowlight';
@@ -16,10 +20,54 @@ import type { CopiedFormat, FormattingState, NoteTab, OutlineItem } from './type
 
 const lowlight = createLowlight(common);
 
+function inlineAtom(node: JSONContent) {
+  return node.type === 'image' || node.type === 'inlineMath';
+}
+
+// Keep linked formulas and images in the same span as the surrounding link text.
+// Escape only literal dollars, leaving math, code and URLs intact.
+function renderInline(node: JSONContent, helpers: MarkdownRendererHelpers): string {
+  const children = node.content ?? [];
+  const linked = (n: JSONContent) => inlineAtom(n) && n.marks?.some(mark => mark.type === 'link');
+  if (!children.some(n => n.text?.includes('$') || linked(n))) return helpers.renderChildren(children);
+  let marker = '\uE000';
+  const raw = JSON.stringify(children);
+  while (raw.includes(marker)) marker += '\uE001';
+  const values = ['\\$'];
+  const escaped = children.map(n => {
+    if (linked(n)) {
+      const index = values.push(helpers.renderChildren([{ ...n, marks: [] }])) - 1;
+      return { type: 'text', marks: n.marks, text: marker + index + marker };
+    }
+    return n.text?.includes('$') && !n.marks?.some(m => m.type === 'code')
+      ? { ...n, text: n.text.replaceAll('$', marker + 0 + marker) } : n;
+  });
+  return helpers.renderChildren(escaped).replace(new RegExp(marker + '(\\d+)' + marker, 'g'), (_, i) => values[i]);
+}
+
+const PlainHeading = Heading.extend({
+  renderMarkdown(node, helpers) {
+    // A final space-separated run of hashes would close the ATX heading.
+    const text = renderInline(node, helpers).replace(/(^|[ \t])(#+)(?=[ \t]*$)/, '$1\\$2');
+    return `${'#'.repeat(node.attrs?.level ?? 1)} ${text}`;
+  },
+});
+
 // The document renderer already joins blocks with two LFs. An empty block
 // needs no extra text, even when the preceding paragraph is also empty.
 const PlainParagraph = Paragraph.extend({
-  renderMarkdown: (node, helpers) => helpers.renderChildren(node.content ?? []),
+  parseMarkdown(token, helpers) {
+    // Tiptap unwraps a lone Markdown image by default, but our images are inline.
+    if (token.tokens?.length === 1 && token.tokens[0].type === 'image') {
+      return helpers.createNode('paragraph', undefined, helpers.parseInline(token.tokens));
+    }
+    return this.parent!(token, helpers);
+  },
+  renderMarkdown(node, helpers) {
+    return renderInline(node, helpers)
+      .replace(/^( {0,3})(#{1,6}(?=\s|$)|[-+](?=\s|$)|(?:-+|=+)[ \t]*$)/gm, '$1\\$2')
+      .replace(/^( {0,3}\d{1,9})([.)])(?=\s|$)/gm, '$1\\$2');
+  },
 });
 
 const LANGUAGES = [
@@ -45,6 +93,18 @@ const COPY_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" s
 
 /** Gemini-style rounded code block card with language selector and copy button */
 const GeminiCodeBlock = CodeBlockLowlight.extend({
+  renderMarkdown(node, helpers) {
+    const code = helpers.renderChildren(node.content ?? []);
+    const language = node.attrs?.language || '';
+    const delimiter = language.includes('`') ? '~' : '`';
+    let size = 3;
+    for (const run of code.matchAll(delimiter === '`' ? /`+/g : /~+/g)) {
+      size = Math.max(size, run[0].length + 1);
+    }
+    const fence = delimiter.repeat(size);
+    return `${fence}${language}\n${code}\n${fence}`;
+  },
+
   addNodeView() {
     return ({ node, getPos, editor }) => {
       const dom = document.createElement('div');
@@ -492,9 +552,43 @@ function escapeAttr(val: string): string {
   return val.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 }
 
+function markdownLink(label: string, href: string, title?: string): string {
+  const url = /[\s()<>\\]/.test(href) ? `<${href.replace(/[<>\\]/g, '\\$&')}>` : href;
+  const caption = title ? ` "${title.replace(/["\\]/g, '\\$&')}"` : '';
+  return `[${label}](${url}${caption})`;
+}
+
+const MarkdownLink = Link.extend({
+  parseMarkdown(token, helpers) {
+    const attrs = { href: token.href, title: token.title || null };
+    const content = helpers.parseInline(token.tokens ?? []);
+    // Tiptap applies Markdown marks to text only.
+    for (const child of content) {
+      if (inlineAtom(child)) (child.marks ??= []).push({ type: 'link', attrs });
+    }
+    return helpers.applyMark('link', content, attrs);
+  },
+  renderMarkdown(node, helpers) {
+    return markdownLink(helpers.renderChildren(node), node.attrs?.href ?? '', node.attrs?.title);
+  },
+});
+
 function resolveDisplayImageSrc(rawSrc: string, baseDir: string | null, remoteHostId: string | null): string {
   if (!rawSrc) return '';
-  if (/^(https?:|data:|blob:|localimg:|remoteimg:)/i.test(rawSrc)) return rawSrc;
+  if (/^(https?:|data:|blob:)/i.test(rawSrc)) return rawSrc;
+  if (/^(localimg|remoteimg|file):/i.test(rawSrc)) {
+    try {
+      const url = new URL(rawSrc);
+      if (url.protocol === 'remoteimg:') {
+        const channels = url.searchParams.getAll('host');
+        return remoteHostId && channels.length === 1 && channels[0] === remoteHostId ? rawSrc : 'about:blank';
+      }
+      if (remoteHostId) return 'about:blank';
+      if (url.protocol === 'localimg:') return rawSrc;
+      if (url.host && url.host !== 'localhost') return 'about:blank';
+      rawSrc = url.pathname;
+    } catch { return 'about:blank'; }
+  }
   const decoded = (() => {
     try {
       return decodeURIComponent(rawSrc);
@@ -562,20 +656,26 @@ const GeminiImage = Image.extend({
     const title = String(node.attrs?.title ?? '');
     const width = Number(node.attrs?.width);
 
-    if (Number.isFinite(width) && width > 0) {
+    let image: string;
+    const sized = Number.isFinite(width) && width > 0;
+    if (sized || /\\(?:[\[\]]|$)/.test(alt)) {
       const altPart = alt ? ` alt="${escapeAttr(alt)}"` : '';
       const titlePart = title ? ` title="${escapeAttr(title)}"` : '';
-      return `<img src="${escapeAttr(src)}"${altPart}${titlePart} width="${Math.round(width)}" />`;
+      const size = sized ? ` width="${Math.round(width)}"` : '';
+      image = `<img src="${escapeAttr(src)}"${altPart}${titlePart}${size} />`;
+    } else {
+      image = '!' + markdownLink(alt.replace(/[\[\]]/g, '\\$&'), src, title);
     }
-    return title ? `![${alt}](${src} "${title}")` : `![${alt}](${src})`;
+    const link = node.marks?.find(mark => mark.type === 'link');
+    return link ? markdownLink(image, link.attrs?.href ?? '', link.attrs?.title) : image;
   },
 
   addNodeView() {
     return ({ node, getPos, editor }) => {
-      const dom = document.createElement('div');
+      const dom = document.createElement('span');
       dom.className = 'image-node';
 
-      const frame = document.createElement('div');
+      const frame = document.createElement('span');
       frame.className = 'image-frame';
 
       const img = document.createElement('img');
@@ -614,7 +714,7 @@ const GeminiImage = Image.extend({
         const startWidth = rect.width || img.naturalWidth || 200;
         const startHeight = rect.height || img.naturalHeight || 200;
         const ratio = startWidth / Math.max(1, startHeight);
-        const containerWidth = dom.clientWidth || 720;
+        const containerWidth = dom.parentElement?.clientWidth || 720;
         let currentWidth = Math.round(startWidth);
 
         const updateBadge = (w: number) => {
@@ -671,7 +771,7 @@ const GeminiImage = Image.extend({
       frame.append(img, badge);
 
       for (const dir of RESIZE_DIRS) {
-        const handle = document.createElement('div');
+        const handle = document.createElement('span');
         handle.className = `image-handle image-handle-${dir}`;
         handle.title = '拖动缩放（双击还原）';
         handle.addEventListener('mousedown', (e) => startDrag(dir, e));
@@ -894,6 +994,20 @@ export interface MarkdownEditorOptions {
   onUpdate: () => void;
   onSelectionUpdate: () => void;
   onOpenLink: (url: string) => void;
+  activeTab: () => NoteTab | undefined;
+  importsFinished: (tab: NoteTab) => void;
+  importFailed: (reason?: 'code') => void;
+  imported: (tab: NoteTab, markdown: string) => void;
+}
+
+// A copied image may be an editor fragment with no clipboard file or plain text.
+function containsImage(slice?: Slice): boolean {
+  let found = false;
+  slice?.content.descendants(node => {
+    if (node.type.name === 'image') found = true;
+    return !found;
+  });
+  return found;
 }
 
 export class MarkdownEditor {
@@ -901,6 +1015,83 @@ export class MarkdownEditor {
   // Keep one mounted view, but never share its document, selection or undo stacks.
   private readonly tabStates = new WeakMap<NoteTab, { markdown: string; state: EditorState }>();
   private suppressUpdate = false;
+  private readonly reading = new WeakMap<NoteTab, Map<Promise<boolean>, (tr: Transaction) => void>>();
+
+  pendingImages(tab: NoteTab) { return [...(this.reading.get(tab)?.keys() ?? [])]; }
+
+  // Also map pending selections through background edits and saved image URL updates.
+  private mapImages(tab: NoteTab, transactions: readonly Transaction[]) {
+    const jobs = this.reading.get(tab);
+    if (jobs?.size) for (const tr of transactions) for (const track of jobs.values()) track(tr);
+  }
+
+  private importImages(opts: MarkdownEditorOptions, files: File[], pos?: number) {
+    const tab = opts.activeTab();
+    if (!tab || tab.awaitingRemote) return;
+    let { doc } = this.editor.state;
+    const initial = pos === undefined ? this.editor.state.selection : TextSelection.near(doc.resolve(pos));
+    if (initial.$from.parent.type.spec.code || initial.$to.parent.type.spec.code) {
+      opts.importFailed('code');
+      return;
+    }
+    const selected = initial.content();
+    let bookmark = initial.getBookmark();
+    const jobs = this.reading.get(tab) ?? new Map<Promise<boolean>, (tr: Transaction) => void>();
+    this.reading.set(tab, jobs);
+    const previous = this.pendingImages(tab).at(-1);
+    const read = Promise.all(files.map(file => new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = reader.onabort = () => reject(new Error('image read failed'));
+      reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject();
+      reader.readAsDataURL(file);
+    }))).catch(() => null);
+    // File reads run in parallel. Insert in the order the user pasted the files.
+    const job = Promise.all([previous, read]).then(([, urls]) => {
+      if (!urls) throw Error('image read failed');
+      const active = tab === opts.activeTab();
+      const cached = this.tabStates.get(tab);
+      const state = active ? this.editor.state : cached?.markdown === tab.content ? cached.state : undefined;
+      if (!state || state.doc !== doc || !this.editor.markdown) throw Error('document changed');
+      const target = bookmark.resolve(doc);
+      if (target.$from.parent.type.spec.code || target.$to.parent.type.spec.code) {
+        opts.importFailed('code');
+        return false;
+      }
+      if (!target.content().eq(selected)) throw Error('selection changed');
+      const tr = closeHistory(state.tr).setSelection(target);
+      for (const [i, url] of urls.entries()) {
+        const steps = tr.steps.length;
+        tr.replaceSelectionWith(state.schema.nodes.image.create({ src: markImport(tab, url), alt: files[i].name }));
+        if (tr.steps.length === steps) throw Error('image insertion failed');
+      }
+      if (!target.eq(state.selection) && pos === undefined) {
+        tr.setSelection(state.selection.map(tr.doc, tr.mapping));
+      }
+      if (active) this.editor.view.dispatch(tr);
+      else {
+        const {state: updated, transactions} = state.applyTransaction(tr);
+        this.mapImages(tab, transactions);
+        const markdown = this.editor.markdown.serialize(updated.doc.toJSON());
+        this.tabStates.set(tab, { state: updated, markdown });
+        opts.imported(tab, markdown);
+      }
+      return true;
+    }).catch(() => {
+      opts.importFailed();
+      return false;
+    }).finally(() => {
+      jobs.delete(job);
+      if (!jobs.size) {
+        this.reading.delete(tab);
+        opts.importsFinished(tab);
+      }
+    });
+    jobs.set(job, tr => {
+      if (tr.before !== doc) return;
+      bookmark = bookmark.map(tr.mapping);
+      doc = tr.doc;
+    });
+  }
 
   constructor(opts: MarkdownEditorOptions) {
     this.editor = new Editor({
@@ -908,12 +1099,12 @@ export class MarkdownEditor {
       extensions: [
         StarterKit.configure({
           codeBlock: false,
+          heading: false,
           paragraph: false,
-          link: {
-            openOnClick: false,
-            autolink: true,
-          },
+          link: false,
         }),
+        MarkdownLink.configure({ openOnClick: false, autolink: true }),
+        PlainHeading,
         PlainParagraph,
         GeminiCodeBlock.configure({
           lowlight,
@@ -925,7 +1116,7 @@ export class MarkdownEditor {
         TableRow,
         TableHeader,
         TableCell,
-        GeminiImage.configure({ allowBase64: true }),
+        GeminiImage.configure({ allowBase64: true, inline: true }),
         TextColor,
         TextHighlight,
         InlineMath,
@@ -954,53 +1145,39 @@ export class MarkdownEditor {
           }
           return false;
         },
-        handleDrop: (view, event) => {
-          const files = event.dataTransfer?.files;
-          if (!files || files.length === 0) return false;
-          const imageFiles = Array.from(files).filter((f) => f.type.startsWith('image/'));
-          if (imageFiles.length === 0) return false;
-
-          event.preventDefault();
+        handleDrop: (view, event, slice) => {
+          const imageFiles = Array.from(event.dataTransfer?.files ?? []).filter(f => f.type.startsWith('image/'));
+          if (!imageFiles.length && !containsImage(slice)) return false;
           const dropPos = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
-          for (const file of imageFiles) {
-            const reader = new FileReader();
-            reader.onload = () => {
-              if (typeof reader.result === 'string') {
-                const chain = this.editor.chain().focus();
-                if (typeof dropPos === 'number') {
-                  chain.setTextSelection(dropPos);
-                }
-                chain.setImage({ src: reader.result, alt: file.name }).run();
-              }
-            };
-            reader.readAsDataURL(file);
+          if (dropPos !== undefined && view.state.doc.resolve(dropPos).parent.type.spec.code) {
+            opts.importFailed('code');
+            return true;
           }
+          if (!imageFiles.length) return false;
+          event.preventDefault();
+          if (dropPos === undefined) opts.importFailed();
+          else this.importImages(opts, imageFiles, dropPos);
           return true;
         },
-        handlePaste: (view, event) => {
+        handlePaste: (view, event, slice) => {
+          const { $from, $to } = view.state.selection;
+          const inCodeBlock = $from.parent.type.spec.code || $to.parent.type.spec.code;
+          if (inCodeBlock && containsImage(slice)) {
+            opts.importFailed('code');
+            return true;
+          }
           const clipboard = event.clipboardData;
           if (!clipboard) return false;
 
-          // Paste images directly as embedded data URLs
-          for (const item of Array.from(clipboard.items)) {
-            if (item.type.startsWith('image/')) {
-              const file = item.getAsFile();
-              if (file) {
-                event.preventDefault();
-                const reader = new FileReader();
-                reader.onload = () => {
-                  if (typeof reader.result === 'string') {
-                    this.editor.chain().focus().setImage({ src: reader.result }).run();
-                  }
-                };
-                reader.readAsDataURL(file);
-                return true;
-              }
-            }
+          const files = Array.from(clipboard.items).filter(i => i.type.startsWith('image/'))
+            .map(i => i.getAsFile()).filter((file): file is File => !!file);
+          if (files.length) {
+            event.preventDefault();
+            this.importImages(opts, files);
+            return true;
           }
 
-          // Smart Markdown paste when pasting plain Markdown (or lightly wrapped plain-text HTML without rich formatting/KaTeX) outside code blocks
-          const inCodeBlock = view.state.selection.$from.parent.type.name === 'codeBlock';
+          // Smart Markdown paste outside code blocks.
           const html = clipboard.getData('text/html');
           const text = clipboard.getData('text/plain');
           const hasRichHtml = Boolean(
@@ -1016,6 +1193,10 @@ export class MarkdownEditor {
           }
           return false;
         },
+      },
+      onTransaction: ({transaction, appendedTransactions}) => {
+        const tab = opts.activeTab();
+        if (tab && this.reading.has(tab)) this.mapImages(tab, [transaction, ...appendedTransactions]);
       },
       onUpdate: () => {
         if (!this.suppressUpdate) {
@@ -1049,6 +1230,13 @@ export class MarkdownEditor {
       }
       const path = url.searchParams.get('path');
       if (url.searchParams.get('host') === activeRemoteHostId && path?.startsWith('/')) yield { img, path, url };
+    }
+  }
+
+  refreshImageLocations(): void {
+    for (const img of this.editor.view.dom.querySelectorAll<HTMLImageElement>('.image-node img')) {
+      const src = imageSources.get(img);
+      if (src) setImageSource(img, src.raw);
     }
   }
 
@@ -1158,6 +1346,27 @@ export class MarkdownEditor {
     return clone.innerHTML;
   }
 
+  // Change only the URL. A replace-all would erase the edits preceding the paste.
+  updateSavedImages(tab: NoteTab, submitted: string, mounted: boolean, replace: (url: string) => string): boolean {
+    const cached = this.tabStates.get(tab);
+    const state = mounted ? this.editor.state : cached?.markdown === submitted ? cached.state : undefined;
+    if (!state) return false;
+    const tr = state.tr.setMeta('addToHistory', false);
+    state.doc.descendants((node, pos) => {
+      if (node.type.name !== 'image' || !node.attrs.src) return;
+      const src = replace(node.attrs.src);
+      if (src !== node.attrs.src) tr.setNodeAttribute(pos, 'src', src);
+    });
+    if (!tr.docChanged) return false;
+    const {state: updated, transactions} = state.applyTransaction(tr);
+    this.mapImages(tab, transactions);
+    this.tabStates.set(tab, { markdown: tab.content, state: updated });
+    if (mounted) this.editor.view.updateState(updated);
+    return true;
+  }
+
+  forgetTab(tab: NoteTab): void { this.tabStates.delete(tab); }
+
   rememberTab(tab: NoteTab): void {
     this.tabStates.set(tab, { markdown: tab.content, state: this.editor.state });
   }
@@ -1170,10 +1379,7 @@ export class MarkdownEditor {
       const tr = closeHistory(cached.state.tr).setMeta(searchPluginKey, { query: '', activeIndex: 0 });
       this.editor.view.updateState(cached.state.apply(tr));
       // ProseMirror can reuse an identical image node for a tab in another directory.
-      for (const img of this.editor.view.dom.querySelectorAll<HTMLImageElement>('.image-node img')) {
-        const src = imageSources.get(img);
-        if (src) setImageSource(img, src.raw);
-      }
+      this.refreshImageLocations();
       return;
     }
 
