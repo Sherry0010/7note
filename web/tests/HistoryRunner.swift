@@ -13,6 +13,13 @@ final class HistoryRunner: NSObject, WKNavigationDelegate {
         let runner = HistoryRunner()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.userContentController.addUserScript(WKUserScript(source: """
+            addEventListener('error', e => {
+              if (e.message || e.target instanceof HTMLScriptElement)
+                window.bootError = e.message ? e.message + ' ' + (e.error?.stack || e.lineno) : e.target.src;
+            }, true);
+            addEventListener('unhandledrejection', e => { window.bootError = String(e.reason); });
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let root = URL(fileURLWithPath: "web/dist", isDirectory: true)
         config.setURLSchemeHandler(AppSchemeHandler(webRoot: root), forURLScheme: "app")
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 780), configuration: config)
@@ -28,14 +35,15 @@ final class HistoryRunner: NSObject, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         do {
             let script = try String(contentsOfFile: "web/tests/tab-history.js", encoding: .utf8)
-            webView.evaluateJavaScript(script) { value, error in
-                if let error = error as NSError? {
-                    print(error.userInfo)
-                    exit(1)
+            webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
+                switch result {
+                case .failure(let error): print((error as NSError).userInfo)
+                case .success(let value):
+                    guard let message = value as? String else { exit(1) }
+                    print(message)
+                    exit(0)
                 }
-                guard let result = value as? String else { exit(1) }
-                print(result)
-                exit(0)
+                exit(1)
             }
         } catch {
             print(error)

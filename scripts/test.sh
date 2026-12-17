@@ -19,13 +19,14 @@ run_suite() {
   "$work/$suite"
 }
 
+run_suite HistoryRunner macos/Sources/[[:upper:]]*.swift
 run_suite UpdateValidationTests macos/Sources/{UpdateManager,LocalFileStore,ImageAssetStore}.swift
 run_suite LatexToOmmlTests macos/Sources/LatexToOmml.swift
 run_suite LocalFileStoreTests macos/Sources/{LocalFileStore,ImageAssetStore}.swift
 run_suite VersionStoreTests macos/Sources/{SessionStore,VersionStore}.swift
 run_suite RemoteVersionStoreTests macos/Sources/{SessionStore,VersionStore,RemoteVersionStore,SSHManager}.swift
 run_suite SSHIdentityTests macos/Sources/{SSHManager,RemoteVersionStore}.swift
-for suite in ExportDestinationTests DocxExporterTests PdfExporterTests HistoryRunner VersionRunner WindowCloseRunner SafetyRunner; do
+for suite in ExportDestinationTests DocxExporterTests PdfExporterTests VersionRunner WindowCloseRunner SafetyRunner; do
   run_suite "$suite" macos/Sources/[[:upper:]]*.swift
 done
 "$work/SafetyRunner" --ssh

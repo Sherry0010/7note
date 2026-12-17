@@ -1,5 +1,12 @@
 // Run inside an isolated WKWebView with the built editor and an empty session.
-(() => {
+// Navigation can finish before the editor's module and empty session are ready.
+const deadline = Date.now() + 8000;
+while (!window.__sevenNoteClose && !window.bootError && Date.now() < deadline) {
+  await new Promise(resolve => setTimeout(resolve, 25));
+}
+if (window.bootError) throw Error('Editor startup: ' + window.bootError);
+if (!window.__sevenNoteClose) throw Error('Editor did not finish initialization');
+return (() => {
   const command = (type, payload) => window.__sevenNoteCommand({ type, payload });
   const select = index => command('selectTabIndex', index);
   const open = (name, content) => command('openFiles', [{ filePath: '/' + name, title: name, content }]);
