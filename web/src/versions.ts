@@ -64,6 +64,8 @@ interface TabBackup {
   closing?: BackupSettings;
   last?: Version;
   error?: string;
+  binding?: Promise<void>;
+  bindingError?: string;
   initialRetry?: RetrySnapshot;
   autoRetry?: RetrySnapshot;
 }
@@ -129,17 +131,47 @@ export class VersionBackups {
     return task;
   }
 
-  async list(key: string): Promise<Version[]> {
-    return (await this.request<{versions: Version[]}>({ op: 'list', key })).versions;
+  async list(key: string, historyIdentity?: string): Promise<Version[]> {
+    return (await this.request<{versions: Version[]}>({ op: 'list', key, historyIdentity })).versions;
   }
 
   async documents(key: string): Promise<VersionDocument[]> {
     return (await this.request<{documents: VersionDocument[]}>({ op: 'documents', key })).documents;
   }
 
-  async read(key: string, id: string): Promise<string> {
-    const { content } = await this.request<{content: string}>({ op: 'read', key, id });
+  async read(key: string, id: string, historyIdentity?: string): Promise<string> {
+    const { content } = await this.request<{content: string}>({ op: 'read', key, id, historyIdentity });
     return readBlankParagraphs(content);
+  }
+
+  // The native queue orders this before edits made immediately after opening.
+  // Refresh only the history badge. Preserve dirty state, retries and timers.
+  bindLocal(tab: NoteTab, change: { previousKey?: string; sameDocument?: boolean } = {}): void {
+    if (!isNativeApp() || tab.remote || !tab.filePath || !tab.historyIdentity) return;
+    const state = this.status(tab);
+    const key = documentKey(tab);
+    if (change.previousKey) delete state.last;
+    const last = state.last;
+    const task = this.request<{latest?: Version}>({
+      op: 'bindLocal', key, title: tab.title, historyIdentity: tab.historyIdentity, ...change,
+    }, tab).then(({latest}) => {
+      if (state.binding !== task || key !== documentKey(tab)) return;
+      delete state.bindingError;
+      if (state.last === last) state.last = latest;
+      this.notify(tab);
+    }).catch(error => {
+      if (state.binding !== task || key !== documentKey(tab)) return;
+      delete state.last;
+      state.bindingError = String(error);
+      this.notify(tab, state.bindingError);
+    });
+    state.binding = task;
+  }
+
+  async ready(tab: NoteTab): Promise<void> {
+    const state = this.status(tab);
+    await state.binding;
+    if (state.bindingError) throw Error(state.bindingError);
   }
 
   async create(tab: NoteTab, kind: Version['kind'], body: string | RetrySnapshot = tab.content, name = '', note = ''): Promise<Version> {
@@ -161,6 +193,10 @@ export class VersionBackups {
     const pending = slot && state[slot];
     if (pending) pending.inFlight = key;
     const current = () => !slot || !pending || (pending.inFlight === key && pending === state[slot]);
+    // Finder moves carry this state and the queued local snapshots with them.
+    // Save As gets a fresh state, and SSH results still require the exact channel.
+    const sameDocument = () => key === documentKey(tab) ||
+      (key.startsWith('local:') && !tab.remote && this.states.get(tab) === state);
     try {
       const content = snapshotText(text);
       if (content === undefined) throw Error('无法确定内嵌图片的位置，请检查 Markdown 格式后重试');
@@ -169,6 +205,7 @@ export class VersionBackups {
       }>({
         op: 'create', key, title: tab.title, kind, name, note,
         content, limits: { days, count, mb },
+        ...(!tab.remote && tab.historyIdentity ? { historyIdentity: tab.historyIdentity } : {}),
         ...(retry ? {retry: true} : {}),
         ...(pending?.before ? {before: pending.before} : {}),
       }, tab);
@@ -181,7 +218,7 @@ export class VersionBackups {
       }
       if (kind === 'manual' && state.autoRetry?.backupPath === backupPath &&
           (state.autoRetry === previousAuto || tab.content === text)) delete state.autoRetry;
-      if (current() && key === documentKey(tab) && (!tab.remote || backupPath === this.settings.backupPath)) {
+      if (current() && sameDocument() && (!tab.remote || backupPath === this.settings.backupPath)) {
         if (!state.last || state.last.createdAt <= latest.createdAt) state.last = latest;
         if (kind === 'initial') delete state.initialRetry;
         if (kind === 'auto') delete state.autoRetry;
@@ -200,7 +237,7 @@ export class VersionBackups {
       const interrupted = kind === 'initial' && pending && tab.remote && !tab.remote.connectionId;
       if (!current() || (kind === 'auto' && state.last !== lastAtStart && state.last?.kind === 'manual') ||
           (tab.remote && backupPath !== this.settings.backupPath) ||
-          (documentKey(tab) !== key && !interrupted)) throw err;
+          (!sameDocument() && !interrupted)) throw err;
       if (tab.remote && kind === 'auto') state.autoRetry = { text, remote: tab.remote, backupPath };
       state.error = String(err);
       this.notify(tab, state.error);
@@ -218,6 +255,11 @@ export class VersionBackups {
       if (!tab.remote || tab.remote.connectionId) void this.create(tab, 'initial', previous).catch(() => {});
     }
     state.firstEdit = false;
+    this.markChanged(tab);
+  }
+
+  markChanged(tab: NoteTab): void {
+    const state = this.status(tab);
     if (!state.changed) delete state.since;
     state.changed = true;
     this.schedule(tab);
@@ -268,13 +310,14 @@ export class VersionBackups {
     const key = documentKey(tab);
     if (key !== oldKey) {
       if (oldKey.startsWith('draft:')) {
-        await this.request({ op: 'associate', key: oldKey, newKey: key, title: tab.title }, tab);
+        await this.request({ op: 'associate', key: oldKey, newKey: key, title: tab.title, historyIdentity: tab.historyIdentity }, tab);
       } else {
         this.stop(tab);
         this.states.delete(tab);
+        this.bindLocal(tab);
       }
       this.edited(tab);
-    }
+    } else this.bindLocal(tab, { sameDocument: true });
     if (explicit && this.automaticEvent(tab, 'onSave')) {
       await this.create(tab, 'auto', tab.savedContent);
     } else if (!tab.remote && this.status(tab).initialRetry) {

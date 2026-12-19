@@ -19,6 +19,54 @@ function delayed(name) {
 const last = () => select(document.querySelectorAll('.tab-item').length - 1);
 const md = () => editor.getMarkdown();
 const disk = async file => (await fixture({file})).file.content;
+{
+  const file = 'backed-before-save.md', key = 'local:' + root + '/' + file;
+  const versions = async () => (await fixture({op:'list',key},'versions')).versions;
+  const read = async id => (await fixture({op:'read',key,id},'versions')).content;
+  await open(file);
+  delayed('snapshot')(true);
+  await until(() => md().includes(';7note='), 'pasted image awaiting extraction');
+  cmd('quickBackup');
+  await until(async () => (await versions())[0]?.kind === 'manual', 'manual snapshot before extracting images');
+  const original = (await versions())[0].id;
+  check((await read(original)).includes('about:blank#image-not-backed-up'), 'manual version excludes image bytes');
+  cmd('save');
+  await until(async () => (await disk(file)).includes('.assets/') && !dirty(), 'saved Markdown links to extracted image');
+  cmd('closeTab');
+  await until(() => !sel('.tab-item.active')?.title.includes(file), 'close without further edits');
+  const latest = (await versions())[0];
+  check(latest.kind === 'auto' && await read(latest.id) === await disk(file), 'close preserves the actual saved image path');
+  check((await read(original)).includes('about:blank#image-not-backed-up'), 'original manual version is immutable');
+}
+{
+  const file = 'timed-image.md', key = 'local:' + root + '/' + file;
+  const schedule = window.setTimeout.bind(window), clear = window.clearTimeout.bind(window);
+  let fire;
+  window.setTimeout = (fn,ms,...args) => {
+    if (!(ms >= 299000 && ms <= 300000)) return schedule(fn,ms,...args);
+    fire = () => { fire = undefined; fn(...args); };
+    return -1;
+  };
+  window.clearTimeout = id => { if (id === -1) fire = undefined; else clear(id); };
+  const latest = async () => {
+    const [v] = (await fixture({op:'list',key},'versions')).versions;
+    return v?.kind === 'auto' ? (await fixture({op:'read',key,id:v.id},'versions')).content : '';
+  };
+  try {
+    await open(file);
+    delayed('timed')(true);
+    await until(() => md().includes(';7note=') && fire, 'pasted image schedules timed backup');
+    fire();
+    await until(async () => (await latest()).includes('image-not-backed-up'), 'timed snapshot contains only a placeholder');
+    cmd('save');
+    await until(async () => !dirty() && (await disk(file)).includes('.assets/') && fire, 'final image path restarts backup timer');
+    fire();
+    await until(async () => await latest() === await disk(file), 'next timed snapshot matches final Markdown without another edit');
+  } finally {
+    window.setTimeout = schedule;
+    window.clearTimeout = clear;
+  }
+}
 const ordered = text => text.includes('![A.png]') && text.indexOf('![A.png]') < text.indexOf('![B.png]');
 for (const background of [false,true]) {
   const file = 'queue'+background+'.md';

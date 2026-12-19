@@ -229,6 +229,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                         }
                         var local = request
                         local["preserveLegacySSH"] = true
+                        local["windowId"] = self.windowId
                         self.reply(callbackId, result: try self.versions.handle(local))
                     }
                 } catch {
@@ -276,7 +277,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                             self.reply(callbackId, result: nil)
                             return
                         }
-                        self.reply(callbackId, result: ["revision": LocalFileStore.digest(bytes), "fileIdentity": stamp.identity])
+                        self.reply(callbackId, result: ["revision": LocalFileStore.digest(bytes), "fileIdentity": stamp.identity,
+                                                        "historyIdentity": stamp.historyIdentity])
                     } else {
                         self.reply(callbackId, result: Self.readMarkdownFile(at: url))
                     }

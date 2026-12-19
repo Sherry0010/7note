@@ -381,6 +381,7 @@ class SevenNoteApp {
         let savedContent = savedTab.content === savedTab.savedContent ? content : readBlankParagraphs(savedTab.savedContent ?? '');
 
         let { revision, fileIdentity } = savedTab;
+        let historyIdentity: string | undefined;
         // A crash snapshot may contain edits. Bind its old baseline only when
         // the last confirmed text still matches the bytes we have just read.
         if (savedTab.filePath && !savedTab.remote) {
@@ -395,9 +396,13 @@ class SevenNoteApp {
               content = savedContent = actual;
               revision = disk.revision;
               fileIdentity = disk.fileIdentity;
+              historyIdentity = disk.historyIdentity;
             } else if (!revision && actual === savedContent) {
               revision = disk.revision;
               fileIdentity = disk.fileIdentity;
+              historyIdentity = disk.historyIdentity;
+            } else if (fileIdentity === disk.fileIdentity) {
+              historyIdentity = disk.historyIdentity;
             }
           }
         }
@@ -407,7 +412,7 @@ class SevenNoteApp {
 
         if (savedTab.isDraft) this.savedDrafts.set(savedTab.id, content);
         this.tabs.push({
-          id: savedTab.id, revision, fileIdentity,
+          id: savedTab.id, revision, fileIdentity, historyIdentity,
           imports: savedTab.imports, imageSourceDirectory: savedTab.imageSourceDirectory, imageOrigins: savedTab.imageOrigins,
           title: cleanTitle,
           filePath: savedTab.filePath,
@@ -433,6 +438,7 @@ class SevenNoteApp {
     }
 
     for (const tab of this.tabs) {
+      this.backups.bindLocal(tab);
       if (isDirty(tab)) this.backups.edited(tab);
     }
     this.applyTheme(this.theme);
@@ -961,6 +967,7 @@ class SevenNoteApp {
       if (baseline && readBlankParagraphs(baseline.content) === tab.savedContent) {
         tab.revision = baseline.revision;
         tab.fileIdentity = baseline.fileIdentity;
+        tab.historyIdentity = baseline.historyIdentity;
       }
     }
     const organize = organization?.options;
@@ -1014,7 +1021,8 @@ class SevenNoteApp {
         if (choice !== 'overwrite') return false;
         if (snapshotText(result.content) !== result.content) throw Error(this.t('backup.inlineOverwrite'));
         const target = selecting
-          ? { ...tab, remote: null, isDraft: false, filePath: result.filePath, title: result.title ?? tab.title }
+          ? { ...tab, remote: null, isDraft: false, filePath: result.filePath, title: result.title ?? tab.title,
+              historyIdentity: result.historyIdentity }
           : tab;
         await this.backups.create(target, 'beforeOverwrite', result.content);
         Object.assign(request, {
@@ -1033,6 +1041,7 @@ class SevenNoteApp {
       tab.savedContent = rewritten;
       tab.revision = result.revision;
       tab.fileIdentity = result.fileIdentity;
+      tab.historyIdentity = result.historyIdentity;
       this.clearExternal(tab);
       const active = tab === this.getActiveTab();
       let reload = unchanged && rewritten !== submitted;
@@ -1041,6 +1050,9 @@ class SevenNoteApp {
           const urls = new Map(imported.map((uri, i) => [uri, result.imagePaths?.[i]]));
           reload = !this.syncSavedImages(tab, rewritten, urls);
         } else tab.content = rewritten;
+        // A pre-save snapshot can contain only clipboard placeholders. The
+        // finalized relative links still need a timed or close snapshot.
+        if (rewritten !== submitted && oldPath === tab.filePath) this.backups.markChanged(tab);
       } else if (this.autoSaveFiles) this.scheduleAutoSaveFile(tab);
       if (organize) {
         tab.imageSourceDirectory = undefined;
@@ -1181,6 +1193,7 @@ class SevenNoteApp {
     const tab = { ...this.createDraftTab(), ...file, savedContent: file.content, isDraft: false };
     this.tabs.push(tab);
     this.activeTabId = tab.id;
+    this.backups.bindLocal(tab);
   }
 
   async openExternalFiles(files: LocalFile[]): Promise<void> {
@@ -1202,19 +1215,26 @@ class SevenNoteApp {
         return this.openExternalFiles(files.filter(f => f !== file));
       }
       // Atomic external writes change the inode before their reload finishes.
-      if (reload?.fileIdentity === fresh.fileIdentity && moved.filePath === path) moved.fileIdentity = fresh.fileIdentity;
+      if (reload?.fileIdentity === fresh.fileIdentity && moved.filePath === path) {
+        moved.fileIdentity = fresh.fileIdentity;
+        moved.historyIdentity = fresh.historyIdentity;
+      }
       return this.openExternalFiles(files.map(f => f === file ? fresh : f));
     }
     if (!this.syncActiveTabContentFromEditor()) return;
     for (const file of files) {
       const existing = this.tabs.find(t => t.filePath === file.filePath) ??
-        this.tabs.find(t => file.fileIdentity && t.fileIdentity === file.fileIdentity);
+        this.tabs.find(t => file.fileIdentity && t.fileIdentity === file.fileIdentity &&
+          (!file.historyIdentity || !t.historyIdentity || t.historyIdentity === file.historyIdentity));
       if (existing) {
         this.activeTabId = existing.id;
         if (existing.filePath !== file.filePath) {
+          const previousKey = documentKey(existing);
           window.clearTimeout(this.fileTimers.get(existing));
           existing.filePath = file.filePath;
           existing.title = file.title;
+          existing.historyIdentity = file.historyIdentity;
+          this.backups.bindLocal(existing, { previousKey });
           this.clearExternal(existing);
           if (file.revision && file.revision === existing.revision && isDirty(existing) && this.autoSaveFiles) {
             this.scheduleAutoSaveFile(existing);
@@ -1601,7 +1621,8 @@ class SevenNoteApp {
 
   private updateBackupStatus(tab: NoteTab): void {
     const badge = document.getElementById('backup-status')!;
-    const { last, error } = this.backups.status(tab);
+    const { last, error: backupError, bindingError } = this.backups.status(tab);
+    const error = bindingError || backupError;
     badge.classList.toggle('hidden', !tab.restorePending && !last && !error);
     badge.classList.toggle('pending', !!tab.restorePending);
     badge.classList.toggle('failed', !!error);
@@ -1655,8 +1676,9 @@ class SevenNoteApp {
       key, title: tab.title, language: this.language, current: snapshotText(current) ?? current,
       canCreate: this.backups.allowed(tab), disabledReason: this.t('backup.remoteDisabled'),
       list: async requested => {
+        await this.backups.ready(tab);
         assertCurrent();
-        const versions = await this.backups.list(requested);
+        const versions = await this.backups.list(requested, requested === key ? tab.historyIdentity : undefined);
         assertCurrent();
         if (requested === key && tab === this.getActiveTab()) {
           this.backups.status(tab).last = versions[0];
@@ -1665,6 +1687,7 @@ class SevenNoteApp {
         return versions;
       },
       documents: async () => {
+        await this.backups.ready(tab);
         assertCurrent();
         const entries = await this.backups.documents(key);
         assertCurrent();
@@ -1672,7 +1695,7 @@ class SevenNoteApp {
       },
       read: async (requested, id) => {
         assertCurrent();
-        const value = await this.backups.read(requested, id);
+        const value = await this.backups.read(requested, id, requested === key ? tab.historyIdentity : undefined);
         assertCurrent();
         return value;
       },
@@ -3788,6 +3811,10 @@ class SevenNoteApp {
         if (disk?.revision && ((!revision && 'content' in disk && typeof disk.content === 'string' && tab.savedContent === readBlankParagraphs(disk.content)) || revision === disk.revision)) {
           tab.revision = disk.revision;
           tab.fileIdentity = disk.fileIdentity;
+          if (disk.historyIdentity !== tab.historyIdentity) {
+            tab.historyIdentity = disk.historyIdentity;
+            this.backups.bindLocal(tab, { sameDocument: true });
+          }
         }
         this.detectExternal(tab, disk ? { revision: disk.revision, fileIdentity: disk.fileIdentity } : { error: this.t('local.unavailable') });
       });
@@ -3922,6 +3949,8 @@ class SevenNoteApp {
       } else {
         tab.revision = expected;
         tab.fileIdentity = 'fileIdentity' in file ? file.fileIdentity : undefined;
+        tab.historyIdentity = 'historyIdentity' in file ? file.historyIdentity : undefined;
+        this.backups.bindLocal(tab, { sameDocument: true });
       }
       tab.restorePending = false;
       this.clearExternal(tab);

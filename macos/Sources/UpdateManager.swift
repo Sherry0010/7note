@@ -72,7 +72,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }()
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.4"
     }
 
     // MARK: - SemVer Comparison

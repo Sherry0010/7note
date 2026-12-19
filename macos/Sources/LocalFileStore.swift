@@ -5,6 +5,7 @@ import Foundation
 /// Revisions instead describe the original bytes, before any Markdown transforms.
 struct LocalFileStamp: Equatable {
     let identity: String
+    let historyIdentity: String
     let mode: mode_t
     let links: nlink_t
     let size: off_t
@@ -15,6 +16,8 @@ struct LocalFileStamp: Equatable {
 
     init(_ s: stat) {
         identity = "\(s.st_dev):\(s.st_ino)"
+        // A recycled inode must not inherit an unrelated document's snapshots.
+        historyIdentity = "\(identity):\(s.st_birthtimespec.tv_sec):\(s.st_birthtimespec.tv_nsec)"
         mode = s.st_mode
         links = s.st_nlink
         size = s.st_size
@@ -107,7 +110,7 @@ enum LocalFileStore {
             throw LocalFileError("无法读取 UTF-8 文档", url)
         }
         return ["filePath": url.path, "title": url.lastPathComponent, "content": text, "utf8BOM": bytes.starts(with: utf8BOM),
-                "revision": digest(bytes), "fileIdentity": stamp.identity]
+                "revision": digest(bytes), "fileIdentity": stamp.identity, "historyIdentity": stamp.historyIdentity]
     }
 
     static func save(_ request: Row, to url: URL, selectedInPanel: Bool = false,

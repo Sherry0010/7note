@@ -126,7 +126,7 @@ export const nativeBridge = {
   },
 
   readFileStatus(filePath: string) {
-    return invoke<Pick<LocalFile, 'revision' | 'fileIdentity'> | null>('readFile', {filePath, revisionOnly: true});
+    return invoke<Pick<LocalFile, 'revision' | 'fileIdentity' | 'historyIdentity'> | null>('readFile', {filePath, revisionOnly: true});
   },
 
   watchLocalFiles(paths: string[], enabled: boolean) {

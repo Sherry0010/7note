@@ -339,6 +339,66 @@ return (() => {
   open('latex-delimiter.md', '\\[x^2 + y^2\\]');
   if (editor.state.doc.firstChild.type.name !== 'blockMath') throw Error('legitimate display math lost');
   checks++;
+  // Always parse a fresh file. Comparing two rendered trees alone misses loss
+  // on the first load, and a single save misses growing list indentation.
+  const ticks = String.fromCharCode(96).repeat(3);
+  for (const [prefix, indent, fence] of [
+    ['1. ', '   ', ticks], ['10) ', '    ', '~~~'], ['- ', '  ', ticks],
+    ['- [x] ', '   ', '~~~'], ['> 1. ', '>    ', ticks],
+  ]) {
+    const blank = prefix.startsWith('>') ? '>\n' : '\n';
+    const code = 'if ok:\n    print(123)';
+    let text = prefix + '步骤\n' + blank + indent + '补充说明\n' + blank +
+      indent + fence + 'python\n' + indent + code.replace('\n', '\n' + indent) +
+      '\n' + indent + fence + '\n\n末段';
+    for (let pass = 0; pass < 5; pass++) {
+      open('list-code-' + checks + '.md', text);
+      const blocks = [];
+      editor.state.doc.descendants(node => { if (node.type.name === 'codeBlock') blocks.push(node); });
+      if (blocks.length !== 1 || blocks[0].attrs.language !== 'python' || blocks[0].textContent !== code) {
+        throw Error('lost code or indentation in ' + text + ' / ' + editor.state.doc);
+      }
+      append('！');
+      command('toggleMode');
+      expect(text + '！', 'preserve list source and code on pass ' + pass);
+      text = source.value;
+      command('toggleMode');
+    }
+  }
+  for (let text of ['1. 首段\n\n   第一行\n\n   第二行\n\n2. 下一项\n\n正文',
+    '1. 示例\n\n   ' + ticks + 'text\n   1. 甲\n   2. 乙\n   ' + ticks + '\n\n正文',
+    '此处有链接 [](./附录.md#结果 "参考") 和 [ ](<folder/a b.md> "说明")。\n\n末段']) {
+    for (let pass = 0; pass < 6; pass++) {
+      open('unchanged-' + checks + '.md', text);
+      append('！');
+      command('toggleMode');
+      expect(text + '！', 'editing the last paragraph leaves the preceding Markdown byte-exact');
+      text = source.value;
+      command('toggleMode');
+    }
+  }
+  for (const text of [
+    '1. 步骤\n\n   说明\n\n   ~~~python\n   value = 1\n   ~~~\n\n2. 结束',
+    '  ' + ticks + 'python\n  value = 1\n  ' + ticks,
+    '甲[](./附录.md#结果 "标题")和[ ](<folder/a b.md>)value = 1',
+  ]) {
+    open('inside-' + checks + '.md', text);
+    let at;
+    editor.state.doc.descendants((node,pos) => {
+      if (node.text?.includes('value = 1')) at = pos + node.text.indexOf('value = 1') + 'value = '.length;
+    });
+    if (at === undefined) throw Error('missing editable text in ' + text);
+    editor.view.dispatch(editor.state.tr.insertText('2', at, at + 1));
+    for (const [action, expected] of [[null, '2'], ['undo', '1'], ['redo', '2']]) {
+      if (action) command(action);
+      command('toggleMode');
+      expect(text.replace('value = 1', 'value = ' + expected), 'edit inside protected Markdown and undo/redo');
+      command('toggleMode');
+    }
+  }
+  open('compact.md', '1. 父\n  1. 子\n  2. 子二\n2. 同级\n\n另一个段落\n\n    代码');
+  if (editor.state.doc.firstChild.firstChild.lastChild.type.name !== 'orderedList') throw Error('compact nesting lost');
+  checks++;
   for (const sample of [
     '正文\n\n<!-- 作者批注 -->\n\n结论',
     '[1] 文中参考\n\n晚些时候 [2]',

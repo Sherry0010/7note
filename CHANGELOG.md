@@ -1,5 +1,19 @@
 # 更新日志 · Changelog
 
+## 1.1.4 · 2026-12-19
+
+- 修复渲染模式下粘贴或编辑有序列表时可能丢失代码块的问题。反复保存、关闭和重开文档时，列表中的多段正文保留原有缩进和空行。
+- 空文字链接和文字只有空格的链接在渲染模式下显示为 `↗`。保存时保留链接原文，包括地址、锚点和标题。
+- 在同一磁盘上移动或重命名本地文档后，从新位置打开即可查看原有版本。旧文件名被复用时，两份文档的历史分开保留。仍指向旧位置的窗口会提示重新打开文档。
+- 粘贴图片后，即使已在保存前创建版本，图片写入文件后的相对路径也会进入下一次定时或关闭备份。已有版本保持原样，图片文件仍需单独保管。
+
+### English
+
+- Fixed missing code blocks when pasting or editing numbered lists in the rendered editor. Paragraphs inside list items keep their indentation and blank lines across repeated saves and reopens.
+- Links with empty or whitespace-only labels appear as `↗`. Saving preserves their original Markdown, including the destination, fragment and title.
+- Reopen a local note after renaming or moving it on the same volume to see its history. Reusing a filename keeps the two histories separate. Windows still pointing to the old path prompt you to reopen the note.
+- After you save a pasted image to disk, the next scheduled or on-close backup records its relative path, even if you took a snapshot before saving. Earlier versions stay intact. Keep image files separately.
+
 ## 1.1.3 · 2026-12-19
 
 - 表格数据列超出表头时提示查看源码。编辑其他段落不再丢失多余的列。行内 Markdown 粘贴保留所在段落，普通 Windows 文档保留 CRLF 换行。

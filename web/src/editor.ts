@@ -1,13 +1,13 @@
 import { markImport } from './imageReferences';
-import { documentTokens, preserveLineEndings } from './blankParagraphs';
+import { documentTokens, markdown, preserveLineEndings } from './blankParagraphs';
 import { translate } from './i18n';
-import { Editor, Extension, InputRule, type JSONContent, Mark, type MarkdownRendererHelpers, type MarkdownToken } from '@tiptap/core';
+import { Editor, Extension, InputRule, type JSONContent, Mark, type MarkdownRendererHelpers, type MarkdownToken, Node } from '@tiptap/core';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import Heading from '@tiptap/extension-heading';
 import Image from '@tiptap/extension-image';
 import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
-import { TaskItem, TaskList } from '@tiptap/extension-list';
+import { OrderedList, TaskItem, TaskList } from '@tiptap/extension-list';
 import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
 import Underline from '@tiptap/extension-underline';
 import { Placeholder } from '@tiptap/extensions';
@@ -121,6 +121,14 @@ const COPY_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" s
 
 /** Gemini-style rounded code block card with language selector and copy button */
 const GeminiCodeBlock = CodeBlockLowlight.extend({
+  parseMarkdown(token, helpers) {
+    // Marked accepts up to three leading spaces on a fence. The parent checks
+    // raw.startsWith(fence), even when the lexer has already recognized code.
+    // Marked already removes fence indentation for backticks, but not tildes.
+    const indent = token.raw?.match(/^( {1,3})~{3,}/)?.[1].length;
+    const text = indent ? token.text?.replace(new RegExp('^ {1,' + indent + '}', 'gm'), '') : token.text;
+    return this.parent!({ ...token, raw: token.raw?.trimStart(), text }, helpers);
+  },
   renderMarkdown(node, helpers) {
     const code = helpers.renderChildren(node.content ?? []);
     const language = node.attrs?.language || '';
@@ -579,8 +587,32 @@ function markdownLink(label: string, href: string, title?: string): string {
   return `[${label}](${url}${caption})`;
 }
 
+// A mark cannot survive without text. Keep the entire empty-label link as one
+// selectable inline node, including the original escaping, title and whitespace.
+const EmptyLink = Node.create({
+  name: 'emptyLink',
+  inline: true,
+  group: 'inline',
+  atom: true,
+  addAttributes: () => ({ raw: { default: '', rendered: false } }),
+  parseHTML() {
+    return [{
+      tag: 'span[data-empty-link]',
+      getAttrs(el) {
+        const raw = el.getAttribute('data-empty-link')!;
+        const [token] = markdown.Lexer.lexInline(raw);
+        return token?.type === 'link' && token.raw === raw && !token.text.trim() ? { raw } : false;
+      },
+    }];
+  },
+  renderHTML: ({ node }) => ['span', { 'data-empty-link': node.attrs.raw, title: node.attrs.raw }, '↗'],
+  renderText: ({ node }) => node.attrs.raw,
+  renderMarkdown: node => node.attrs?.raw ?? '',
+});
+
 const MarkdownLink = Link.extend({
   parseMarkdown(token, helpers) {
+    if (token.raw && /^\[\s*\]/.test(token.raw)) return helpers.createNode('emptyLink', { raw: token.raw });
     const attrs = { href: token.href, title: token.title || null };
     const content = helpers.parseInline(token.tokens ?? []);
     // Tiptap applies Markdown marks to text only.
@@ -1086,6 +1118,44 @@ const TextHighlight = Mark.create({
   },
 });
 
+// Let Marked handle decimal-list continuations. It accounts for the whole
+// marker and doesn't interpret numbers inside fences as new list items.
+// Keep Tiptap's compact nesting and alphabetic/Roman marker support.
+const orderedTokenizer = OrderedList.config.markdownTokenizer!;
+const MarkdownOrderedList = OrderedList.extend({
+  markdownTokenizer: {
+    ...orderedTokenizer,
+    tokenize(src, tokens, lexer) {
+      if (/^\s*\d+[.)](?:\s|$)/.test(src)) {
+        for (const [line] of src.matchAll(/^[^\n]+/gm)) {
+          if (/^\s*(?:\d+|[a-z]+)[.)](?:\s|$)/i.test(line)) continue;
+          if (/^[ \t]/.test(line)) return;
+          break;
+        }
+      }
+      return orderedTokenizer.tokenize(src, tokens, lexer);
+    },
+  },
+  parseMarkdown(token, helpers) {
+    if (!token.ordered || token.items?.[0]?.text == null) return this.parent!(token, helpers);
+    // Marked emits inline tokens inside a text wrapper for tight lists. The
+    // ordered-list handler otherwise interprets images and links as plain text.
+    const items = token.items.map(item => {
+      if (!item.task) return item;
+      const blocks = [...(item.tokens ?? [])];
+      const marker = blocks[0]?.type === 'checkbox' ? blocks.shift() : undefined;
+      const first = blocks[0];
+      if (!first?.tokens) return item;
+      const inline = [...first.tokens];
+      const checkbox = marker ?? inline.shift();
+      if (checkbox?.type !== 'checkbox') return item;
+      blocks[0] = { ...first, type: 'paragraph', tokens: [{ type: 'text', text: checkbox.raw }, ...inline] };
+      return { ...item, tokens: blocks };
+    });
+    return helpers.createNode('orderedList', { start: token.start }, helpers.parseChildren(items));
+  },
+});
+
 /** TaskItem that seamlessly converts `- ` bullet items into checkboxes when typing `[ ] `, `[] `, or `[x] ` */
 const GeminiTaskItem = TaskItem.extend({
   addInputRules() {
@@ -1153,12 +1223,16 @@ function sourceRisk(text: string) {
     try { if (truncatedTable(documentTokens(text))) return 'table'; }
     catch { return 'markup'; }
   }
-  if (/^(?:\uFEFF)?(?:---|\+\+\+)[ \t]*\r?\n|<[a-z!/?]|\]\s*:|\[\^|(?:^|\n)[ \t>]*\[/i.test(text)) return 'markup';
+  // Keep unedited list continuations and code fences byte-for-byte. Normalized
+  // indentation and blank lines can turn a later paragraph into a code block.
+  if (/^[ \t>]+(?:\x60{3,}|~{3,})/m.test(text) ||
+      (/^[ \t>]*(?:[-*+]|\d+[.)]|[a-z]+[.)])[ \t]+/im.test(text) && /\n[ \t>]*\r?\n[ \t>]+[^\s>]/.test(text))) return 'markup';
+  if (/^(?:\uFEFF)?(?:---|\+\+\+)[ \t]*\r?\n|<[a-z!/?]|\]\s*:|\[\^|\[\s*\]\(|(?:^|\n)[ \t>]*(?:\d+[.)][ \t]+)?\[/i.test(text)) return 'markup';
 }
 
 function looksLikeMarkdown(text: string): boolean {
   if (text.length < 2) return false;
-  return /(^#{1,6}\s|^>\s|^[-*+]\s|^\d+\.\s|^```|^~~~|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|^\|.+\||\$[^\s$][^$\n]*\$|\$\$|\\\(.*\\\)|\\\[[\s\S]*\\\])/m.test(text);
+  return /(^#{1,6}\s|^>\s|^[-*+]\s|^\d+\.\s|^```|^~~~|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]*\]\([^)]+\)|^\|.+\||\$[^\s$][^$\n]*\$|\$\$|\\\(.*\\\)|\\\[[\s\S]*\\\])/m.test(text);
 }
 
 export interface MarkdownEditorOptions {
@@ -1373,12 +1447,15 @@ export class MarkdownEditor {
         LegacyEmphasis,
         StarterKit.configure({
           codeBlock: false,
+          orderedList: false,
           heading: false,
           paragraph: false,
           link: false,
           underline: false,
         }),
         MarkdownLink.configure({ openOnClick: false, autolink: true }),
+        EmptyLink,
+        MarkdownOrderedList,
         PlainHeading,
         PlainParagraph,
         GeminiCodeBlock.configure({

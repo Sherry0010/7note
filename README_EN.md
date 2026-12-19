@@ -33,9 +33,13 @@ Edit local notes and SSH files, preview equations, revisit earlier versions and 
 
 </div>
 
-## About v1.1.3
+## About v1.1.4
 
-Version 1.1.3 improves Markdown preservation, equation editing, repeated saves and SSH writes. The rendered editor preserves comments, footnotes and YAML when it can isolate the change. If it cannot, it blocks the edit and offers to switch to Source mode. See the [release page](https://github.com/Sherry0010/7note/releases/latest) for the latest published build.
+This release fixes missing code blocks and paragraphs in lists and preserves links with empty labels. Reopening a renamed local file brings its history with it. After you save a pasted image, the next scheduled or on-close backup records its relative path. See the [changelog](CHANGELOG.md) and the [latest release](https://github.com/Sherry0010/7note/releases/latest).
+
+## Editing tips
+
+The rendered editor shows links with empty labels as `↗`. Switch to Source mode to inspect or edit the full link. The editor preserves comments, footnotes and YAML when it can isolate the change. If it cannot, it blocks the edit and offers to switch to Source mode.
 
 If a row has more cells than its header, the editor offers to show the complete table in Source mode. Editing other paragraphs preserves those cells. Escape a pipe inside a cell as `\|`, for example `$P(A\|B)$`.
 
@@ -60,6 +64,8 @@ This release requires an **Apple Silicon Mac (arm64)** running **macOS 13 or lat
 ## Version history and recovery
 
 Click the clock icon or press `⌃⌘H`. Choose **New version** to add a name and a note. Select a version by date on the right and switch between Preview and Source on the left. The document selector also lists closed drafts with backups.
+
+After moving or renaming a local file on the same volume, reopen it at its new location to see its history. If another document previously used that location, choose **Previous document** in the document selector to preview its versions or open one as a new draft. For files renamed before upgrading, you may still need to look under the old path.
 
 **Restore keeps a copy of your current text first.** The selected version opens in the editor with automatic writeback paused. Review it and press `⌘S` to save it to the file. For a local version, you can also choose **Open as draft**.
 

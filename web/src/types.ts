@@ -51,11 +51,13 @@ export interface LocalFile {
   content: string;
   revision?: string;
   fileIdentity?: string;
+  historyIdentity?: string;
 }
 
 export interface NoteTab {
   revision?: string;
   fileIdentity?: string;
+  historyIdentity?: string;
   // Only newly imported clipboard/drop URLs are eligible for extraction.
   imports?: string[];
   imageSourceDirectory?: string;

@@ -13,6 +13,8 @@ final class VersionStore {
     private var db: OpaquePointer?
     private let fields = "id, createdAt, kind, name, note, bytes"
     private let newest = "createdAt DESC, rowid DESC"
+    private var openFiles: [String: [String: String]] = [:] // path → window → last seen identity
+    private var displaced: [String: Set<String>] = [:]
 
     init(root: URL, now: @escaping () -> Date = Date.init) {
         self.root = root
@@ -25,6 +27,9 @@ final class VersionStore {
 
     func handle(_ payload: [String: Any]) throws -> [String: Any] {
         guard let op = payload["op"] as? String else { throw Failure.invalid }
+        if op == "bindLocal", let key = payload["key"] as? String {
+            return try bindLocal(key, payload)
+        }
         try connect()
         if op == "documents" {
             let scope = payload["preserveLegacySSH"] as? Bool == true ? "substr(doc, 1, 4) <> 'ssh:'" : "1"
@@ -40,8 +45,10 @@ final class VersionStore {
         case "create":
             return try create(key, payload)
         case "list":
+            try checkBinding(key, payload)
             return ["versions": try query("SELECT \(fields) FROM versions WHERE doc=? ORDER BY \(newest)", [key])]
         case "read":
+            try checkBinding(key, payload)
             guard let id = payload["id"] as? String,
                   var row = try query("SELECT \(fields), digest FROM versions WHERE doc=? AND id=?", [key, id]).first,
                   let digest = row.removeValue(forKey: "digest") as? String else { throw Failure.missing }
@@ -51,11 +58,97 @@ final class VersionStore {
             return ["content": text, "version": row]
         case "associate":
             guard let newKey = payload["newKey"] as? String, !newKey.isEmpty else { throw Failure.invalid }
+            if key.hasPrefix("draft:"), payload["historyIdentity"] is String {
+                return try bindLocal(newKey, payload, draft: key)
+            }
             try query("UPDATE versions SET doc=?, title=COALESCE(NULLIF(?, ''), title) WHERE doc=?",
                       [newKey, payload["title"] as? String ?? "", key])
             return ["ok": true]
         default:
             throw Failure.invalid
+        }
+    }
+
+    // Other windows may still hold an inode from before several atomic writes.
+    // Invalidate those windows on a move, even if automatic backups were off.
+    private func remember(_ key: String, _ identity: String, _ payload: Row, source: String?) {
+        func invalidate(_ path: String) {
+            if let windows = openFiles.removeValue(forKey: path) {
+                displaced[path, default: []].formUnion(windows.values)
+            }
+        }
+        if let source, source != key { invalidate(source) }
+        if payload["sameDocument"] as? Bool != true, openFiles[key]?.values.contains(identity) == false {
+            invalidate(key)
+        }
+        displaced[key]?.remove(identity)
+        openFiles[key, default: [:]][payload["windowId"] as? String ?? identity] = identity
+    }
+
+    private func checkBinding(_ key: String, _ payload: Row) throws {
+        guard key.hasPrefix("local:/"), let identity = payload["historyIdentity"] as? String else { return }
+        if displaced[key]?.contains(identity) == true { throw Failure.identity }
+        if try !query("SELECT 1 FROM local_files WHERE identity=? AND doc<>?", [identity, key]).isEmpty {
+            throw Failure.identity
+        }
+    }
+
+    // Keep path keys compatible with existing histories. Only versioned files
+    // have an identity entry. An atomic save changes that identity, a rename
+    // changes the path, and an unrelated file can later reuse either path.
+    private func bindLocal(_ key: String, _ payload: Row, draft: String? = nil) throws -> Row {
+        guard key.hasPrefix("local:/"), let identity = payload["historyIdentity"] as? String, !identity.isEmpty,
+              let title = payload["title"] as? String else { throw Failure.invalid }
+        let previous = payload["previousKey"] as? String
+        if let previous, !previous.hasPrefix("local:/") || previous == key { throw Failure.invalid }
+        // Opening an unversioned note must not create a backup database.
+        if db == nil, !FileManager.default.fileExists(atPath: root.appendingPathComponent("history.sqlite").path) {
+            remember(key, identity, payload, source: previous)
+            return ["ok": true]
+        }
+        try connect()
+        try query("BEGIN IMMEDIATE")
+        do {
+            let known = try query("SELECT doc FROM local_files WHERE identity=?", [identity]).first?["doc"] as? String
+            let target = try query("SELECT identity FROM local_files WHERE doc=?", [key]).first?["identity"] as? String
+            // A verified move of an open tab can also adopt pre-index histories.
+            var source = known
+            if source == nil, let previous,
+               try query("SELECT 1 FROM local_files WHERE doc=?", [previous]).isEmpty {
+                source = previous
+            }
+            if source != key {
+                let replacing = payload["sameDocument"] as? Bool == true
+                if source != nil || (target != nil && !replacing) {
+                    // Never merge an unrelated destination into the moving note.
+                    // Its snapshots stay available to browse and open as a copy.
+                    let archive = "archive:\(UUID().uuidString):" + key.dropFirst("local:".count)
+                    try query("UPDATE versions SET doc=? WHERE doc=?", [archive, key])
+                    try query("UPDATE local_files SET doc=? WHERE doc=?", [archive, key])
+                }
+                if let source {
+                    try query("UPDATE versions SET doc=?, title=? WHERE doc=?", [key, title, source])
+                    try query("DELETE FROM local_files WHERE doc=?", [source])
+                }
+            }
+            // Bind existing draft snapshots only after isolating any prior
+            // occupant of the selected path. No new snapshot is created here.
+            if let draft {
+                try query("UPDATE versions SET doc=?, title=? WHERE doc=?", [key, title, draft])
+            }
+            if source != key {
+                try query("""
+                    INSERT INTO local_files(doc, identity) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM versions WHERE doc=?)
+                    ON CONFLICT(doc) DO UPDATE SET identity=excluded.identity
+                    """, [key, identity, key])
+            }
+            let latest = try query("SELECT \(fields) FROM versions WHERE doc=? ORDER BY \(newest) LIMIT 1", [key]).first
+            try query("COMMIT")
+            remember(key, identity, payload, source: source)
+            return latest.map { ["ok": true, "latest": $0] } ?? ["ok": true]
+        } catch {
+            _ = try? query("ROLLBACK")
+            throw error
         }
     }
 
@@ -70,6 +163,10 @@ final class VersionStore {
         var removed = Set<String>()
         try query("BEGIN IMMEDIATE")
         do {
+            if key.hasPrefix("local:/"), let identity = payload["historyIdentity"] as? String {
+                try checkBinding(key, payload)
+                try query("INSERT OR IGNORE INTO local_files(doc, identity) VALUES(?,?)", [key, identity])
+            }
             let version: Row
             let skipped: Bool
             let name = payload["name"] as? String ?? ""
@@ -105,6 +202,9 @@ final class VersionStore {
             if (try? Data(contentsOf: url)) != data {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: url, options: .atomic)
+            }
+            if !removed.isEmpty {
+                try query("DELETE FROM local_files WHERE NOT EXISTS (SELECT 1 FROM versions WHERE versions.doc=local_files.doc)")
             }
             try query("COMMIT")
             removeUnreferenced(removed)
@@ -200,6 +300,7 @@ final class VersionStore {
                 """)
             try query("CREATE INDEX IF NOT EXISTS versions_doc ON versions(doc)")
             try query("CREATE INDEX IF NOT EXISTS versions_digest ON versions(digest)")
+            try query("CREATE TABLE IF NOT EXISTS local_files (doc TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE)")
         } catch {
             if let db { sqlite3_close(db) }
             db = nil
@@ -246,7 +347,7 @@ final class VersionStore {
     }
 
     private enum Failure: LocalizedError {
-        case invalid, missing, corrupt, full, retention
+        case invalid, missing, corrupt, full, retention, identity
         var errorDescription: String? {
             switch self {
             case .invalid: return "备份参数不完整"
@@ -254,6 +355,7 @@ final class VersionStore {
             case .corrupt: return "备份内容校验失败，无法恢复"
             case .full: return "备份空间不足，请提高备份空间上限"
             case .retention: return "无法补存编辑前的版本，请提高备份数量或延长保留期限"
+            case .identity: return "文件位置或身份已变化，请从当前位置重新打开文档"
             }
         }
     }

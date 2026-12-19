@@ -162,7 +162,7 @@ cmd('save');
 await until(async () => (await fixture({file:'Code.md'})).file.content === before.replace('1;', '1;sample'), 'saved code stays inside one fence');
 {
   const paste = text => transferEvent('paste',{items:[],getData: type => type === 'text/plain' ? text : ''});
-  for (const [i, text] of ['**加粗**','行内 $x$ 公式','[链接](paper.md)'].entries()) {
+  for (const [i, text] of ['**加粗**','行内 $x$ 公式','[链接](paper.md)','[](paper.md#1 "备用")','[ ](paper.md)'].entries()) {
     await open('Inline'+i+'.md','甲乙');
     editor.commands.setTextSelection(2);
     paste(text);
@@ -170,6 +170,19 @@ await until(async () => (await fixture({file:'Code.md'})).file.content === befor
     cmd('undo');
     check(editor.getMarkdown() === '甲乙', 'undo inline paste '+i);
   }
+  const list = '1. 步骤\n\n   说明\n\n   ~~~python\n   print(123)\n   ~~~\n\n2. 结束\n\n末段';
+  await open('PastedList.md','');
+  paste(list);
+  cmd('save');
+  await until(async () => (await fixture({file:'PastedList.md'})).file.content === list, 'paste and save the complete list');
+  if (!source.classList.contains('hidden')) cmd('toggleMode');
+  check(editor.state.doc.textContent.includes('print(123)'), 'code remains visible after list paste');
+  const body = list.replace('末段', '链接 [](./附录.md#结果 "参考")。\n\n末段').replaceAll('\n', '\r\n');
+  await open('NestedCode.md',body);
+  editor.commands.insertContentAt(editor.state.doc.content.size - 1,'!');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file:'NestedCode.md'})).file.content === body+'!',
+    'disk preserves CRLF, nested code and empty-label links outside an edit');
   await open('Tilde.md','');
   paste('~~~js\nconst x = 1\n~~~');
   const button = sel('.code-copy-btn');
@@ -539,7 +552,7 @@ const mockSession = message => {
   else if (action === 'chooseNotesDir') receive(id, {path:'/fixture'});
   else if (action === 'setDefaultMarkdownApp') {
     receive(id, {ok:setDefault, error:setDefault ? undefined : 'fixture error', isDefaultMarkdownApp:setDefault,
-      notesDir:'', pdfDir:'', docxDir:'', defaultAppName:'fixture', appVersion:'1.1.3'});
+      notesDir:'', pdfDir:'', docxDir:'', defaultAppName:'fixture', appVersion:'1.1.4'});
   } else forward(message);
 };
 handler.postMessage = mockSession;

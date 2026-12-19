@@ -248,7 +248,9 @@ export class VersionHistory {
   private documentLabel(doc: VersionDocument): string {
     const where = doc.key.startsWith('draft:')
       ? this.t('草稿', 'Draft') + ' ' + new Date(doc.createdAt).toLocaleString()
-      : doc.key.replace(/^local:/, '');
+      : doc.key.startsWith('archive:')
+        ? this.t('原路径历史', 'Previous document') + ' · ' + doc.key.replace(/^archive:[^:]+:/, '')
+        : doc.key.replace(/^local:/, '');
     return `${doc.title}  ·  ${where}`;
   }
 

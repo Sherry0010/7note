@@ -223,12 +223,48 @@ cmd('openFiles',[(await fixture({file:'AutoMoved.md'})).file]);
 await until(async () => (await fixture({file:'AutoMoved.md'})).file.content === 'retained change' && !dirty(), 'moving a note reschedules auto-save at the verified path');
 $('toggle-autosave').click();
 await open('Rename.md', 'first location');
-edit('edit before moving');
-await fixture({file:'Rename.md',rename:'Renamed.md'});
-cmd('openFiles',[(await fixture({file:'Renamed.md'})).file]);
-await until(() => sel('.tab-item.active').title.includes('/Renamed.md') && source.value === 'edit before moving','rebind moved file without losing edits');
+const historyAt = async file => (await fixture({op:'list',key:'local:'+root+'/'+file},'versions')).versions;
+{
+  const target = window.webkit.messageHandlers.sevenNote;
+  const post = target.postMessage.bind(target), receiveReply = window.__sevenNoteReceive;
+  let originalId, release;
+  target.postMessage = message => {
+    if (message.action === 'versions' && message.payload.kind === 'initial') originalId = message.id;
+    post(message);
+  };
+  window.__sevenNoteReceive = (id,value,error) => {
+    if (id === originalId) release = () => receiveReply(id,value,error);
+    else receiveReply(id,value,error);
+  };
+  edit('edit before moving');
+  await until(() => release, 'original written, acknowledgement delayed');
+  const initial = (await historyAt('Rename.md'))[0];
+  await fixture({file:'Rename.md',rename:'Renamed.md'});
+  cmd('openFiles',[(await fixture({file:'Renamed.md'})).file]);
+  await until(() => sel('.tab-item.active').title.includes('/Renamed.md') && source.value === 'edit before moving','rebind moved file without losing edits');
+  target.postMessage = post;
+  window.__sevenNoteReceive = receiveReply;
+  release();
+  cmd('quickBackup');
+  await until(async () => (await historyAt('Renamed.md'))[0]?.kind==='manual', 'manual backup after moving');
+  const after = await historyAt('Renamed.md');
+  check(after.length === 2 && after[1].id === initial.id && !(await historyAt('Rename.md')).length,
+    'late reply does not duplicate or lose the original at the new path');
+}
+cmd('showVersionHistory');
+await until(() => $('version-preview')?.textContent === 'edit before moving' &&
+  !$('version-restore').classList.contains('hidden'), 'renamed file can restore its own previous version');
+$('version-close').click();
 cmd('save');
-await until(async () => (await fixture({file:'Renamed.md'})).file.content === 'edit before moving','save at renamed path');
+await until(async () => (await fixture({file:'Renamed.md'})).file.content === 'edit before moving' && !dirty(),'save at renamed path');
+cmd('closeTab');
+await until(() => !sel('.tab-item.active').title.includes('/Renamed.md'), 'closed after atomic save');
+await fixture({file:'Renamed.md',rename:'Twice.md'});
+cmd('openFiles',[(await fixture({file:'Twice.md'})).file]);
+await until(async () => (await historyAt('Twice.md')).map(v=>v.kind).join() === 'manual,initial' &&
+  !(await historyAt('Renamed.md')).length, 'closed note history follows its new identity after a save');
+await open('Rename.md','unrelated replacement');
+check(!(await historyAt('Rename.md')).length, 'reusing the original name does not expose the moved history');
 await open('Relative.md', '![local](example.png)');
 cmd('toggleMode');
 await until(() => sel('.image-node img')?.src.includes('example.png'), 'initial local preview');

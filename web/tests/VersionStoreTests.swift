@@ -131,6 +131,94 @@ struct VersionStoreTests {
         mustFail({ try store.handle(["op":"create", "key":quota, "kind":"initial", "content":String(repeating:"Q", count:600_000),
                                      "before":current["createdAt"]!, "limits":["mb":1]]) }, "late original cannot use newer snapshot's space")
         check(try list(quota).first?["id"] as? String == current["id"] as? String, "newest snapshot survives quota rollback")
+        let moves = root.appendingPathComponent("moves")
+        store = VersionStore(root: moves)
+        let old = "local:/A.md", new = "local:/B.md", another = "local:/C.md"
+        func bind(_ key: String, _ identity: String, previous: String? = nil,
+                  sameDocument: Bool = false, window: String = "first") throws {
+            var request: Row = ["op": "bindLocal", "key": key, "historyIdentity": identity,
+                                "title": (key as NSString).lastPathComponent, "windowId": window]
+            request["previousKey"] = previous
+            request["sameDocument"] = sameDocument
+            _ = try store.handle(request)
+        }
+        try bind(old, "A1")
+        check(!fm.fileExists(atPath: moves.path), "opening an unversioned note creates no history")
+        let moving = try create(old, "A original", "manual")["version"] as! Row
+        let originalId = moving["id"] as! String
+        try bind(old, "A1") // Legacy snapshots, no identity yet.
+        try bind(old, "A2", sameDocument: true) // Atomic write, same note.
+        let other = try create(new, "B original", "manual")["version"] as! Row
+        let otherId = other["id"] as! String
+        try bind(new, "B1")
+        store = VersionStore(root: moves)
+        try bind(new, "A2") // The old tab is closed, B.md previously existed.
+        try bind(new, "A2", previous: old) // A second window observes the same move.
+        check(try list(old).isEmpty && list(new).count == 1 && read(new, originalId)["content"] as? String == "A original",
+              "closed rename after atomic save and restart follows the same version")
+        let docs = try store.handle(["op": "documents"])["documents"] as! [Row]
+        let archive = docs.compactMap { $0["key"] as? String }.first { $0.hasPrefix("archive:") }!
+        check(try docs.count == 2 && read(archive, otherId)["content"] as? String == "B original",
+              "unrelated destination history stays readable separately")
+        mustFail({ try read(new, otherId) }, "new path never restores the displaced document")
+        try bind(another, "B1")
+        check(try list(archive).isEmpty && read(another, otherId)["content"] as? String == "B original",
+              "displaced document can also be reopened under its own name")
+        try bind(old, "replacement")
+        check(try list(old).isEmpty, "reuse the old name without sharing history")
+        try bind(old, "A2", previous: new)
+        check(try list(new).isEmpty && read(old, originalId)["content"] as? String == "A original",
+              "a subsequent rename back to the original path is reversible")
+        mustFail({ try store.handle(["op":"create", "key":new, "historyIdentity":"A2", "kind":"auto",
+                                     "content":"stale edit"]) }, "a stale tab cannot reattach history to an obsolete path")
+        mustFail({ try store.handle(["op":"list", "key":another, "historyIdentity":"A2"]) },
+                 "a stale tab cannot present an unrelated note's history as its own")
+        mustFail({ try store.handle(["op":"read", "key":another, "historyIdentity":"A2", "id":otherId]) },
+                 "a pending preview cannot cross a move")
+        mustFail({ try store.handle(["op":"bindLocal", "key":old, "historyIdentity":"Z", "previousKey":c,
+                                     "title":"B.md"]) }, "a move cannot bind SSH to a local path")
+        check(try list(old).count == 1 && list(new).isEmpty, "failed bindings leave the live history untouched")
+        _ = try store.handle(["op":"create", "key":old, "historyIdentity":"A1", "kind":"beforeReload",
+                              "content":"other window unsaved"])
+        try bind(new, "A2")
+        check(try list(new).count == 2 && list(old).isEmpty, "another window can protect edits without reversing an atomic save")
+        let draft = try create(a, "manual draft", "manual")["version"] as! Row
+        _ = try store.handle(["op":"associate", "key":a, "newKey":another, "historyIdentity":"fresh", "title":"C.md"])
+        check(try list(a).isEmpty && list(another).count == 1 &&
+              read(another, draft["id"] as! String)["content"] as? String == "manual draft",
+              "existing draft versions stay separate from a reused path's former occupant")
+        try bind(old, "B1")
+        check(try read(old, otherId)["content"] as? String == "B original", "former occupant can still follow its own identity")
+        // A second window may still hold the inode from *before* several saves.
+        try bind(new, "A2", window: "second")
+        try bind(new, "A3", sameDocument: true)
+        try bind(new, "A3", window: "third")
+        try bind(new, "A4", sameDocument: true)
+        let older: Row = ["op": "list", "key": new, "historyIdentity": "A2"]
+        check(try (store.handle(older)["versions"] as? [Row])?.count == 2,
+              "other window can still see the same note after consecutive atomic writes")
+        try bind("local:/Moved.md", "A4", previous: new)
+        try bind(new, "unrelated")
+        _ = try store.handle(["op":"create", "key":new, "historyIdentity":"unrelated", "kind":"manual", "content":"new note"])
+        mustFail({ try store.handle(older) }, "a pre-save window cannot see the replacement note after a move")
+        mustFail({ try store.handle(["op":"create", "key":new, "historyIdentity":"A3", "kind":"auto",
+                                     "content":"old note"]) }, "a pre-save window cannot back up to a reused name")
+        check(try list(new).count == 1 && list("local:/Moved.md").count == 2, "both histories remain independent")
+        let manual = root.appendingPathComponent("manual-only")
+        store = VersionStore(root: manual)
+        try bind(old, "V1")
+        try bind(old, "V1", window: "second")
+        try bind(old, "V2", sameDocument: true)
+        check(!fm.fileExists(atPath: manual.path), "two windows and a save with backup disabled create no database")
+        _ = try store.handle(["op":"create", "key":old, "historyIdentity":"V2", "kind":"manual", "content":"manual note"])
+        try bind(new, "V2", previous: old)
+        try bind(old, "V3")
+        _ = try store.handle(["op":"create", "key":old, "historyIdentity":"V3", "kind":"manual", "content":"another note"])
+        mustFail({ try store.handle(["op":"list", "key":old, "historyIdentity":"V1"]) },
+                 "stale pre-backup window cannot see a reused name with automatic backups off")
+        mustFail({ try store.handle(["op":"create", "key":old, "historyIdentity":"V1", "kind":"manual",
+                                     "content":"wrong"]) }, "manual backup cannot cross a move")
+        check(try list(old).count == 1 && list(new).count == 1, "manual histories remain separate")
         let blocked = root.appendingPathComponent("blocked", isDirectory: true)
         try fm.createDirectory(at: blocked, withIntermediateDirectories: true)
         try Data().write(to: blocked.appendingPathComponent("snapshots"))
