@@ -1,7 +1,9 @@
 import { imageReferences, portableText } from './imageReferences';
+import { preserveLineEndings } from './blankParagraphs';
 
-// WebKit's native undo manager belongs to the page, not to the tab displayed
-// in the shared textarea. Keep source edits and their selections per document.
+// WebKit shares undo across the page. Isolate each source tab and each modal field.
+type TextField = HTMLTextAreaElement | HTMLInputElement;
+
 interface Snapshot {
   text: string;
   start: number;
@@ -23,16 +25,16 @@ export class SourceHistory {
     return this.current.text;
   }
 
-  rememberSelection(input: HTMLTextAreaElement, startNewGroup = false): void {
+  rememberSelection(input: TextField, startNewGroup = false): void {
     if (startNewGroup || input.selectionStart !== this.current.start || input.selectionEnd !== this.current.end) {
       this.group = '';
-      this.current.start = input.selectionStart;
-      this.current.end = input.selectionEnd;
+      this.current.start = input.selectionStart ?? 0;
+      this.current.end = input.selectionEnd ?? 0;
     }
   }
 
-  record(input: HTMLTextAreaElement, inputType: string): void {
-    if (input.value === this.current.text) return;
+  record(input: TextField, inputType: string, text = preserveLineEndings(input.value, this.current.text)): void {
+    if (text === this.current.text) return;
     const now = Date.now();
     const typing = ['insertText', 'deleteContentBackward', 'deleteContentForward'].includes(inputType);
     const composing = inputType === 'insertCompositionText';
@@ -51,7 +53,7 @@ export class SourceHistory {
     this.group = inputType;
     this.lastEdit = now;
     this.future.length = 0;
-    this.current = { text: input.value, start: input.selectionStart, end: input.selectionEnd };
+    this.current = { text, start: input.selectionStart ?? 0, end: input.selectionEnd ?? 0 };
   }
 
   replaceImages(urls: Map<string, string | undefined>, imports: string[], submitted: string, written: string): void {
@@ -89,7 +91,7 @@ export class SourceHistory {
     }
   }
 
-  move(action: 'undo' | 'redo', input: HTMLTextAreaElement): boolean {
+  move(action: 'undo' | 'redo', input: TextField): boolean {
     const next = (action === 'undo' ? this.past : this.future).pop();
     if (!next) return false;
     this.rememberSelection(input);
@@ -99,9 +101,9 @@ export class SourceHistory {
     return true;
   }
 
-  restore(input: HTMLTextAreaElement): void {
+  restore(input: TextField): void {
     this.group = '';
     input.value = this.current.text;
-    input.setSelectionRange(this.current.start, this.current.end);
+    if (input.selectionStart !== null) input.setSelectionRange(this.current.start, this.current.end);
   }
 }

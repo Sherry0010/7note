@@ -36,7 +36,6 @@ export interface SSHHostInfo extends Connection {
   defaultPath: string;
   pinnedDirs: string[];
   source: 'ssh_config' | 'custom';
-  hasKeychainPassword: boolean;
   connected: boolean;
 }
 
@@ -44,7 +43,6 @@ export interface SSHDirEntry {
   name: string;
   path: string;
   isDir: boolean;
-  mtime: number;
 }
 
 export interface LocalFile {
@@ -85,8 +83,6 @@ export interface OutlineItem {
 export interface PersistedSession {
   ssh?: import('./sshSettings').SSHSettings;
   backup?: import('./versions').BackupSettings;
-  windowId?: string;
-  windowCount?: number;
   freshWindow?: boolean;
   activeTabId: string | null;
   sidebarOpen: boolean;

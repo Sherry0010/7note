@@ -9,6 +9,7 @@ final class SafetyRunner: NSObject, WKScriptMessageHandler {
     typealias Row = [String: Any]
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private var view: WKWebView!
+    private var testWindow: NSWindow?
     private var bridge: WebBridge!
     private var remote = "remote0"
     private var connection = "first"
@@ -67,7 +68,12 @@ final class SafetyRunner: NSObject, WKScriptMessageHandler {
         case "--ssh": suite = "ssh-races"
         case "--policy": suite = "ssh-backups"
         case "--images": suite = "image-races"
-        case "--interaction": suite = "interaction"
+        case "--interaction":
+            suite = "interaction"
+            // WebKit needs an AppKit undo manager for text fields. Keep the window offscreen.
+            testWindow = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            testWindow?.contentView = view
+            testWindow?.makeFirstResponder(view)
         default: suite = "safety"
         }
         let script = try ["safety-helpers", suite].map {

@@ -1,5 +1,45 @@
 # 更新日志 · Changelog
 
+## 1.1.3 · 2026-12-19
+
+- 表格数据列超出表头时提示查看源码。编辑其他段落不再丢失多余的列。行内 Markdown 粘贴保留所在段落，普通 Windows 文档保留 CRLF 换行。
+- 本地文件不支持安全替换时提示另存。遇到保存冲突时保留回滚过程中出现的外部修改。旧版会话升级时保留原窗口的草稿。
+- 久未编辑的文档重新备份原稿。本地首次备份失败后可以重试，SSH 补备受限时保留失败提示。无法进入的远程目录不再显示其他位置的文件。
+- 修复长文源码跳转、查找栏遮挡表格按钮、章节折叠和标签定位。修复弹窗期间访达打开请求丢失，以及关闭最后一个窗口后部分菜单失效的问题。
+- 正确排版 HTML 上下标。中文加粗叠加下划线、文字颜色或高亮后，重新打开仍保留格式。
+- 区分金额与公式，保留紧邻数字的行内公式和标题中的公式。公式编辑框跟随正文滚动，行内输入含换行时保留输入并提示修改。
+- 任务列表中的普通列表保留编号或项目符号，子任务独立显示完成状态。图片支持百分比和相对字号宽度，新增表格行继承列对齐。
+- 图片缩放中切换标签或视图会取消拖动。单击缩放柄或拖回起点保留原尺寸。粘贴图文时保留文字、格式和图片顺序。
+- 折叠章节时将受影响的光标或选区收回到可见标题。设置、SSH 和更新弹窗隔离正文操作，输入框可独立撤销。
+- 撤销回载入状态时保留原文，避免将方括号正文误读为公式。可能丢失批注、脚注或 YAML 的粘贴会转到源码模式。
+- 草稿暂存失败时提示并重试。源码待办和插表使用当前选区。查找支持跨格式匹配，编辑后同步更新计数。
+- SSH 历史目录无法完整列出时停止清理共享快照。主机配置读写失败会提示，避免覆盖已有配置。精简主机和目录列表查询。
+- 保存、切换和关闭前先处理公式输入。连续保存会记住最后一次请求的内容。
+- 源码模式支持多行缩进和反缩进，大纲识别六级标题，跳过围栏代码并按文本框中的实际位置跳转。
+- 快照保留代码和正文里的图片地址示例。预览和整理图片时正确处理查询参数、片段和经过编码的文件名。
+- SSH 侧栏可新建 Markdown 文件。首次备份中断后其他文档可继续备份，查询空历史不创建目录。
+- SSH 写回会校验实际换下的文件。服务器需支持 Python `ctypes` 和原子交换，缺少支持时停止覆盖。
+
+### English
+
+- The editor warns about table rows with extra cells and preserves them when you edit other paragraphs. Inline Markdown pastes stay in the current paragraph. Windows notes retain CRLF line endings.
+- Local saves offer Save As when safe replacement is unavailable. Recovery files preserve competing writes during rollback. Upgrading a legacy session keeps drafts in the original window.
+- Reopening an old note protects the original even if an earlier backup has expired. Failed local snapshots can be retried. SSH reports retention failures and stops listing files when the requested directory is inaccessible.
+- Fixed navigation in long source files, overlapping Find and table controls, folded sections and tab visibility. Finder requests survive conflict dialogs. Menu commands can reopen the editor after the last window closes.
+- HTML superscripts and subscripts render in place. Bold Chinese text retains underlining, color and highlighting when reopened.
+- Prices and digits next to inline math no longer interfere with equations. The outline includes formulas. The equation editor stays visible when scrolling and keeps multiline input available for correction.
+- Nested lists keep their markers and each task shows its own completion state. Images respect percentage and font-relative widths. New table rows inherit column alignment.
+- Switching tabs or views cancels image resizing. Clicking a handle or dragging back to the starting point preserves the original size. Pasting mixed content keeps text, formatting and image order.
+- Folding a section moves any affected selection to a visible heading. Settings, SSH and update dialogs isolate document commands. Each input field has its own undo history.
+- Undoing back to the loaded document preserves its original text. Literal brackets stay text. Pasting switches to Source mode when needed to keep comments, footnotes or YAML.
+- Failed draft recovery saves display a warning and retry automatically. Source commands use the current selection. Search spans formatting changes and updates counts during edits.
+- SSH history cleanup stops if a version directory cannot be read. Failed host configuration changes preserve the previous file. Listing hosts and files requires fewer system calls.
+- Saving, switching tabs and closing a note commit pending equations. Repeated saves keep the last requested revision.
+- Source mode indents and unindents multiple lines. Its outline recognizes all six heading levels, excludes fenced code and uses the text area's line endings for navigation.
+- Snapshots preserve image URL examples in code and prose. Image preview and organization handle queries, fragments and encoded filenames.
+- Create Markdown files from the SSH sidebar. An interrupted first backup no longer blocks other notes. Reading empty history leaves the server directory untouched.
+- SSH saves verify the file displaced by the write. They require Python `ctypes` and atomic file exchange and stop if either is unavailable.
+
 ## 1.1.2 · 2026-12-19
 
 ### 升级方法

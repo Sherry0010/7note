@@ -34,6 +34,23 @@ class RemoteFiles(unittest.TestCase):
     def rpc(self, op, **args):
         return json.loads(run(script('fileScript'), dict(op=op, path=str(self.note), **args)))
 
+    def test_listing_requires_read_and_search_access(self):
+        request = dict(op='list', path=str(self.note.parent))
+        code = script('fileScript')
+        folder = self.note.parent
+        try:
+            for mode in [0o600, 0o100]:
+                folder.chmod(mode)
+                if not os.access(folder, os.R_OK | os.X_OK):
+                    denied = json.loads(run(code, request))
+                    self.assertFalse(denied['ok'])
+                    self.assertNotIn('entries', denied)
+        finally:
+            folder.chmod(0o700)
+        listed = json.loads(run(code, request))
+        self.assertEqual(listed['path'], str(folder))
+        self.assertEqual(listed['entries'], [dict(name=self.note.name, path=str(self.note), isDir=False)])
+
     def test_save(self):
         for mode in [0o600, 0o640, 0o644, 0o660, 0o664, 0o755]:
             with self.subTest(mode=oct(mode)):
@@ -71,6 +88,15 @@ class RemoteFiles(unittest.TestCase):
         self.assertTrue(self.rpc('write', expectedRevision=changed['revision'], force=True, content='')['saved'])
         self.assertEqual(self.note.read_bytes(), b'')
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS server metadata')
+    def test_mac_server_metadata(self):
+        attr = 'com.7note.testLabel'
+        subprocess.run(['/usr/bin/xattr', '-w', attr, 'draft', str(self.note)], check=True)
+        saved = self.rpc('write', expectedRevision=self.rpc('read')['revision'], content='edited')
+        self.assertTrue(saved['saved'])
+        self.assertEqual(self.note.read_text(), 'edited')
+        self.assertEqual(subprocess.check_output(['/usr/bin/xattr', '-p', attr, str(self.note)]).strip(), b'draft')
+
     def test_moved_or_linked_file(self):
         target = self.note.rename(self.note.with_name('moved.md'))
         self.assertTrue(self.rpc('write', force=True, content='new')['missing'])
@@ -107,6 +133,91 @@ class RemoteFiles(unittest.TestCase):
         self.assertTrue(result['conflict'])
         self.assertEqual(result['revision'], hashlib.sha256(self.note.read_bytes()).hexdigest())
         self.assertEqual(self.note.read_bytes(), '外改\r\n'.encode())
+        self.assertFalse(list(self.note.parent.glob('.7note-*')))
+
+    def save_at_exchange(self, hook):
+        # Run the actual platform swap, inserting a competing writer at its boundary.
+        marker = "op = request['op']"
+        source = script('fileScript')
+        self.assertEqual(source.count(marker), 1)
+        wrapper = """from pathlib import Path
+swap = exchange
+calls = 0
+def exchange(tmp, path):
+    global calls
+    calls += 1
+    note = Path(path)
+""" + textwrap.indent(textwrap.dedent(hook), '    ')
+        code = source.replace(marker, wrapper + '\n' + marker)
+        return json.loads(run(code, dict(op='write', path=str(self.note),
+            expectedRevision=self.rpc('read')['revision'], content='editor')))
+
+    def test_external_edit_at_exchange(self):
+        for mutation in ['edit', 'replace']:
+            with self.subTest(mutation=mutation):
+                self.note.write_bytes('文档\r\n'.encode())
+                result = self.save_at_exchange(f"""
+                    if calls == 1:
+                        stamp = note.stat()
+                        other = note if '{mutation}' == 'edit' else note.with_name('other.md')
+                        other.write_bytes('外改\\r\\n'.encode())
+                        os.utime(other, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                        if note != other:
+                            os.replace(other, note)
+                    swap(tmp, path)
+                """)
+                self.assertTrue(result['conflict'])
+                self.assertFalse(result['saved'])
+                self.assertEqual(result['revision'], self.rpc('read')['revision'])
+                self.assertEqual(self.note.read_bytes(), '外改\r\n'.encode())
+                self.assertFalse(list(self.note.parent.glob('.7note-*')))
+
+    def test_move_at_exchange(self):
+        original = self.note.read_bytes()
+        result = self.save_at_exchange("""
+            note.rename(note.with_name('moved.md'))
+            swap(tmp, path)
+        """)
+        self.assertFalse(result['saved'])
+        self.assertTrue(result['missing'])
+        self.assertFalse(self.note.exists())
+        self.assertEqual(self.note.with_name('moved.md').read_bytes(), original)
+        self.assertFalse(list(self.note.parent.glob('.7note-*')))
+
+    def test_failed_rollback_retains_displaced_file(self):
+        result = self.save_at_exchange("""
+            if calls == 1:
+                note.write_bytes(b'external')
+            else:
+                raise OSError('rollback unavailable')
+            swap(tmp, path)
+        """)
+        self.assertFalse(result['saved'])
+        self.assertEqual(self.note.read_bytes(), b'editor')
+        recovery, = self.note.parent.glob('.7note-*')
+        self.assertIn(str(recovery), result['error'])
+        self.assertEqual(recovery.read_bytes(), b'external')
+
+    def test_second_writer_during_rollback(self):
+        result = self.save_at_exchange("""
+            note.write_bytes(b'external' if calls == 1 else b'second')
+            swap(tmp, path)
+        """)
+        self.assertFalse(result['saved'])
+        self.assertEqual(self.note.read_bytes(), b'external')
+        recovery, = self.note.parent.glob('.7note-*')
+        self.assertIn(str(recovery), result['error'])
+        self.assertEqual(recovery.read_bytes(), b'second')
+
+    def test_unavailable_exchange_keeps_original(self):
+        original = self.note.read_bytes()
+        result = self.save_at_exchange("""
+            sys.modules['ctypes'] = None
+            swap(tmp, path)
+        """)
+        self.assertFalse(result['saved'])
+        self.assertIn('原子交换', result['error'])
+        self.assertEqual(self.note.read_bytes(), original)
         self.assertFalse(list(self.note.parent.glob('.7note-*')))
 
     def test_create_is_exclusive(self):

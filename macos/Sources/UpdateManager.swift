@@ -72,14 +72,13 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }()
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.3"
     }
 
     // MARK: - SemVer Comparison
 
     func isVersion(_ remote: String, newerThan current: String) -> Bool {
-        let r = parseVersion(remote)
-        let c = parseVersion(current)
+        guard let r = parseVersion(remote), let c = parseVersion(current) else { return false }
         let count = max(r.count, c.count)
         for i in 0..<count {
             let rv = i < r.count ? r[i] : 0
@@ -89,12 +88,11 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         return false
     }
 
-    private func parseVersion(_ raw: String) -> [Int] {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
-            .split(separator: "-").first.map(String.init) ?? raw
-        return cleaned.split(separator: ".").map { Int($0) ?? 0 }
+    private func parseVersion(_ raw: String) -> [Int]? {
+        guard raw.range(of: #"\Av?[0-9]+(?:\.[0-9]+){1,2}\z"#, options: .regularExpression) != nil else { return nil }
+        let parts = raw.dropFirst(raw.hasPrefix("v") ? 1 : 0).split(separator: ".")
+        let values = parts.compactMap { Int($0) }
+        return values.count == parts.count ? values : nil
     }
 
     // MARK: - Check for Updates (Zero-Rate-Limit Chain: Custom Feed -> GitHub CDN latest.json -> GitHub Web JSON)
@@ -122,6 +120,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     func updateInfo(version: String, download: String? = nil, digest: String? = nil,
                     page: String? = nil, notes: String = "") -> [String: Any] {
+        guard parseVersion(version) != nil else {
+            return ["ok": false, "error": "更新版本号无效", "currentVersion": currentVersion]
+        }
         let package = Self.package(download, digest: digest)
         let release = Self.releasePage(page).absoluteString
         return [
@@ -185,9 +186,10 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 completion(nil)
                 return
             }
-            completion(self.updateInfo(version: version, download: json["url"] as? String,
+            let info = self.updateInfo(version: version, download: json["url"] as? String,
                                        digest: json["sha256"] as? String, page: json["htmlUrl"] as? String,
-                                       notes: json["notes"] as? String ?? ""))
+                                       notes: json["notes"] as? String ?? "")
+            completion(info["ok"] as? Bool == true ? info : nil)
         }.resume()
     }
 

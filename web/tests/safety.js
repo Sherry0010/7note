@@ -618,6 +618,134 @@ cmd('undo');
 cmd('save');
 await until(async () => (await fixture({file:'Hidden.md'})).file.content.includes('Hidden.assets/'), 'undo restores the unsaved image for extraction');
 check(!source.value.includes(';7note='), 'restored image leaves no marker');
+const codeOnly = '~~~md\n![a](data:image/png;base64,abc123)\n~~~\n\n正文';
+await open('ConflictCode.md', 'base');
+edit('approved overwrite');
+await fixture({file:'ConflictCode.md', text:codeOnly});
+await until(prompt, 'external code example');
+await closeDialog('ssh-change-keep');
+cmd('save');
+await until(() => $('ssh-change-overwrite'), 'overwrite a document containing a code example');
+await closeDialog('ssh-change-overwrite');
+await until(async () => !dirty() && (await fixture({file:'ConflictCode.md'})).file.content === 'approved overwrite',
+  'code samples do not block conflict protection');
+await open('Indent.md', '一\n二');
+source.setSelectionRange(0, source.value.length);
+source.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}));
+cmd('save');
+await until(async () => !dirty() && (await fixture({file:'Indent.md'})).file.content === '  一\n  二',
+  'save the whole indented selection');
+const annotated = '---\r\ntitle: "标题"\r\n---\r\n\r\n段落[^1]\r\n\r\n[^1]: 脚注\r\n\r\n<!-- 批注 -->\r\n\r\n结尾';
+await open('Annotated.md', annotated);
+const annotationDisk = async () => (await fixture({file:'Annotated.md'})).file.content;
+cmd('toggleMode');
+editor.commands.insertContentAt(editor.state.doc.content.size - 1, '。');
+cmd('save');
+await until(async () => !dirty() && await annotationDisk() === annotated + '。', 'manual save preserves raw markup and CRLF');
+$('toggle-autosave').click();
+cmd('undo');
+await until(async () => !dirty() && await annotationDisk() === annotated, 'auto-save after undo restores the original bytes');
+const citations = '[1] 文中参考\n\n晚些时候 [2]';
+await open('Citations.md', citations);
+editor.commands.insertContentAt(editor.state.doc.content.size - 1, '。');
+cmd('undo');
+await wait(1800);
+check((await fixture({file:'Citations.md'})).file.content === citations && !dirty(), 'no automatic rewrite after undo');
+$('toggle-autosave').click();
+const pasteMarkdown = text => {
+  const e = new Event('paste', {bubbles:true, cancelable:true});
+  Object.defineProperty(e, 'clipboardData', {value:{items:[],getData:key => key === 'text/plain' ? text : ''}});
+  editor.view.dom.dispatchEvent(e);
+};
+for (const [file, body] of [
+  ['PasteYaml.md', '---\r\ntitle: "示例"\r\n---\r\n\r\n# 标题'],
+  ['PasteNote.md', '# 正文\n\n<!-- 保留批注 -->\n\nH<sub>2</sub>O'],
+  ['PasteFootnote.md', '# 标题\n\n段落[^1]\n\n[^1]: 脚注'],
+  ['PasteExtraCell.md', '| 项目 | 值 |\n| --- | --- |\n| 测试 | $P(A|B)$ | 条件概率 |'],
+]) {
+  await open(file, '');
+  pasteMarkdown(body);
+  check(!source.classList.contains('hidden') && source.value === body.replaceAll('\r\n','\n'), 'paste original ' + file);
+  cmd('undo');
+  check(source.value === '', 'undo original paste');
+  cmd('redo');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file})).file.content === body, 'save exact pasted bytes ' + file);
+  cmd('toggleMode');
+}
+{
+  const file = 'ExtraCell.md';
+  const body = '| 样品 | 电压 |\n| --- | --- |\n| a | 3.3 | Q78 |\n\n结论';
+  cmd('syncPreferences',{backup:{auto:true,initial:true,remote:false}});
+  await open(file,body);
+  check($('toast-text').textContent.includes('表头') && !$('toast-action').classList.contains('hidden'),
+    'warn when the rendered table cannot show every field');
+  cmd('toggleMode');
+  check($('toast').classList.contains('hidden'), 'dismiss table warning in source view');
+  cmd('toggleMode');
+  const target = window.webkit.messageHandlers.sevenNote;
+  const forward = target.postMessage.bind(target);
+  let attempts = 0, failures = 1;
+  target.postMessage = msg => {
+    if (msg.action === 'versions' && msg.payload.kind === 'initial' && ++attempts <= failures) {
+      return queueMicrotask(() => receive(msg.id, null, 'temporary error'));
+    }
+    forward(msg);
+  };
+  editor.commands.insertContentAt(editor.state.doc.content.size - 1, '!');
+  await until(() => $('backup-status').classList.contains('failed'), 'temporary local pre-edit backup failure visible');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file})).file.content === body+'!', 'keep overflow cells on disk');
+  await until(() => attempts === 2 && !$('backup-status').classList.contains('failed'), 'retry original on local save');
+  const key = 'local:'+(await fixture({file})).file.filePath;
+  const {versions} = await fixture({op:'list',key},'versions');
+  check(versions.length === 1 && (await fixture({op:'read', key, id:versions[0].id},'versions')).content === body,
+    'exact pre-edit manuscript restored on retry');
+  cmd('syncPreferences',{backup:{auto:true,initial:true,remote:false,onSave:true}});
+  await open('Delayed.md','old');
+  const delayed = 'local:'+(await fixture({file:'Delayed.md'})).file.filePath;
+  const list = async () => (await fixture({op:'list',key:delayed},'versions')).versions;
+  attempts = 0;
+  failures = 2;
+  editor.commands.insertContentAt(editor.state.doc.content.size - 1, '!');
+  await until(() => $('backup-status').classList.contains('failed'), 'initial failed before explicit backup');
+  cmd('save');
+  await until(async () => attempts === 2 && (await list())[0]?.kind === 'auto', 'newer snapshot survives second failed attempt');
+  check($('backup-status').classList.contains('failed'), 'newer snapshot does not clear original failure');
+  target.postMessage = forward;
+  cmd('save');
+  await until(async () => !$('backup-status').classList.contains('failed') &&
+    (await list()).map(v => v.kind).join() === 'auto,initial', 'retry preserves order without duplicating the latest snapshot');
+  cmd('syncPreferences',{backup:{auto:true,initial:true,remote:false}});
+}
+{
+  const file = 'Windows.md', raw = '前言\r\n\r\n结论';
+  await open(file,raw);
+  editor.commands.insertContentAt(editor.state.doc.content.size - 1, '!');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file})).file.content === raw+'!', 'rendered edit preserves CRLF');
+  cmd('toggleMode');
+  edit(source.value+'?');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file})).file.content === raw+'!?', 'source typing preserves CRLF');
+  cmd('toggleMode');
+  await open('FinalBreak.md',raw+'\r\n');
+  editor.commands.insertContentAt(editor.state.doc.content.size - 1, '!');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file:'FinalBreak.md'})).file.content === raw+'!\r\n', 'retain a single final newline');
+}
+await open('SelectionPaste.md','左旧右');
+editor.commands.setTextSelection({from:2,to:3});
+pasteMarkdown('H<sub>2</sub>O');
+check(source.value === '左H<sub>2</sub>O右' && source.selectionStart === source.value.length - 1, 'raw paste replaces only the selected text');
+cmd('undo');
+check(source.value === '左旧右', 'undo a protected paste into an existing note');
+cmd('toggleMode');
+await open('RegularPaste.md','');
+pasteMarkdown('**加粗**');
+check(source.classList.contains('hidden') && editor.state.doc.firstChild.firstChild.marks[0].type.name === 'bold',
+  'safe Markdown still pastes in rendered mode');
+cmd('toggleMode');
 cmd('newTab');
 cmd('toggleMode');
 paste();

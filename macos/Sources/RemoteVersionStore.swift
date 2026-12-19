@@ -67,8 +67,17 @@ def require(ok, message='备份元数据校验失败'):
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
-def folder(directory, private=True):
-    directory.mkdir(mode=0o700, exist_ok=True)
+def exists(file):
+    # A dangling link or a permissions error must not look like an empty store.
+    try:
+        file.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+def folder(directory, private=True, create=False):
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
     s = directory.lstat()
     require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid(), '备份目录类型或所有者不正确')
     require(not (s.st_mode & (0o077 if private else 0o022)), '备份目录权限过宽，请使用私有目录')
@@ -101,17 +110,31 @@ def doc_id(name):
 
 def snapshot(key):
     require(re.fullmatch('[0-9a-f]{64}', key))
-    return folder(snapshots/key[:2]) / (key + '.md')
+    return folder(snapshots/key[:2], create=op == 'create') / (key + '.md')
 
 def metadata(directory):
     folder(directory)
-    info = json.loads(checked(directory/'document.json').decode('utf-8'))
+    file = directory/'document.json'
+    if not exists(file):
+        # An interrupted first backup may leave an empty versions directory
+        # and a temporary metadata file. Never ignore orphaned snapshot references.
+        for item in directory.iterdir():
+            if item.name == 'versions':
+                require(not any(folder(item).iterdir()), '版本目录缺少文档元数据，请检查 ' + str(directory))
+            else:
+                require(item.name.startswith('.writing-'))
+                checked(item)
+        return None
+    info = json.loads(checked(file).decode('utf-8'))
     require(doc_id(info['path']) == directory.name)
     return info
 
 def records(directory):
     versions = folder(directory/'versions')
-    for file in versions.glob('*.json'):
+    # glob suppresses directory read errors, which would hide shared snapshot references.
+    for file in versions.iterdir():
+        if not file.name.endswith('.json'):
+            continue
         row = json.loads(checked(file).decode('utf-8'))
         require(file.name == version_filename(row))
         require(re.fullmatch('[0-9a-f]{64}', row['digest']))
@@ -130,15 +153,17 @@ def public(row):
 def all_docs():
     for directory in documents.iterdir():
         if re.fullmatch('[0-9a-f]{64}', directory.name):
-            yield directory, metadata(directory)
+            info = metadata(directory)
+            if info is not None:
+                yield directory, info
+
+def limit(key, default):
+    n = request.get('limits', {}).get(key, default)
+    return n if type(n) is int and 0 < n <= 1000000 else default
 
 def prune(directory, rows, new, now):
     # Build the retention plan before writing anything. A protected snapshot
     # keeps its bytes alive even if another path referred to them temporarily.
-    limits = request.get('limits', {})
-    def limit(key, default):
-        n = limits.get(key, default)
-        return n if type(n) is int and 0 < n <= 1000000 else default
     days, count = limit('days', 30), limit('count', 100)
     budget = limit('mb', 2048)*1024*1024
     files = {}
@@ -182,12 +207,12 @@ def handle():
             if last:
                 docs.append(dict(info, createdAt=last['createdAt']))
         return {'documents':sorted(docs, key=lambda d:d['createdAt'], reverse=True)}
-    require(path.startswith('/') and chr(0) not in path, '远程文件路径无效')
     directory = documents/doc_id(path)
     info = directory/'document.json'
     rows = []
-    if directory.exists() and info.exists():
-        require(metadata(directory)['path'] == path)
+    existing_doc = metadata(directory) if exists(directory) else None
+    if existing_doc is not None:
+        require(existing_doc['path'] == path)
         rows = sorted(records(directory), key=order, reverse=True)
     if op == 'list':
         return {'versions':[public(row) for row in rows]}
@@ -204,19 +229,22 @@ def handle():
     data = request['content'].encode('utf-8')
     key = digest(data)
     blob = snapshot(key)
-    folder(directory)
-    versions = folder(directory/'versions')
-    if not info.exists():
+    folder(directory, create=True)
+    versions = folder(directory/'versions', create=True)
+    if existing_doc is None:
         atomic(info, {'path':path, 'title':request.get('title') or os.path.basename(path)})
     existing = None
     identifier = str(uuid.uuid4())
     created = int(time.time()*1000)
     if rows:
         created = max(created, rows[0]['createdAt']+1)
-        if kind in automatic and rows[0]['digest'] == key:
+        # Never anchor a delayed original to an already expired automatic snapshot.
+        recent = created - rows[0]['createdAt'] < limit('days', 30)*86400000
+        if kind in automatic and rows[0]['digest'] == key and (
+                kind == 'auto' or rows[0]['kind'] == 'manual' or (request.get('retry') and recent)):
             existing = rows[0]
     now = created
-    if request.get('retry') is True and rows:
+    if request.get('retry') is True and rows and recent:
         # A newer snapshot may have committed in another window or lost its reply.
         request.setdefault('before', rows[0]['createdAt'])
     if 'before' in request:
@@ -231,9 +259,9 @@ def handle():
                            sequence=max((r['sequence'] for r in rows), default=0)+1)
     plan = ([], []) if existing else prune(directory, rows, row, now)
     if plan is None:
-        return {'version':public(rows[0]), 'skipped':True, 'digest':rows[0]['digest']}
+        return {'skipped':True, 'stored':False}
     expired, unused = plan
-    if not blob.exists() or checked(blob) != data:
+    if not exists(blob) or checked(blob) != data:
         atomic(blob, data)
     require(digest(checked(blob)) == key, '服务器快照写入校验失败')
     if not existing:
@@ -244,10 +272,33 @@ def handle():
         file = snapshot(old)
         if file.exists() and digest(checked(file)) == old:
             file.unlink()
-    answer = {'version':public(row), 'skipped':bool(existing), 'digest':key}
+    answer = {'version':public(row), 'skipped':bool(existing), 'stored':True, 'digest':key}
     if 'before' in request:
         answer['latest'] = public(rows[0])
     return answer
+
+def open_store():
+    writing = op == 'create'
+    if writing:
+        root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif not exists(root):
+        return False
+    folder(root, private=False, create=writing)
+    # Lock the directory across client processes, including readers and garbage collection.
+    lock = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(lock, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
+    marker = root/'.7note-v1'
+    if not exists(marker):
+        require(not any(exists(root/name) for name in ('documents','snapshots','imports')),
+                '目录中已有同名数据，请指定独立的服务器备份目录')
+        if not writing:
+            return False
+        atomic(marker, b'7note')
+    require(checked(marker) == b'7note')
+    for directory in (documents, snapshots):
+        if writing or exists(directory):
+            folder(directory, create=writing)
+    return exists(documents)
 
 try:
     raw = request['backupPath']
@@ -255,19 +306,14 @@ try:
             and not set(raw.split('/')).intersection(('.', '..')), '无效的服务器备份目录')
     root = Path(os.path.expanduser(raw))
     require(root not in (Path.home(), Path('/')), '请指定单独的备份目录')
-    root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    folder(root, private=False)
-    # Lock the directory across client processes, including readers and garbage collection.
-    lock = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    marker = root/'.7note-v1'
-    if not marker.exists():
-        require(not any((root/name).exists() for name in ('documents','snapshots','imports')),
-                '目录中已有同名数据，请指定独立的服务器备份目录')
-        atomic(marker, b'7note')
-    require(checked(marker) == b'7note')
-    documents, snapshots = folder(root/'documents'), folder(root/'snapshots')
-    answer = handle()
+    if op != 'documents':
+        require(path.startswith('/') and chr(0) not in path, '远程文件路径无效')
+    documents, snapshots = root/'documents', root/'snapshots'
+    if open_store():
+        answer = handle()
+    else:
+        require(op in ('list', 'documents'), '未找到此文档的历史版本')
+        answer = {'documents' if op == 'documents' else 'versions':[]}
 except (OSError, ValueError, KeyError, TypeError) as exc:
     answer = {'error':'SSH 版本备份失败：' + str(exc)}
 print(json.dumps(answer, ensure_ascii=True))

@@ -148,6 +148,23 @@ await close('cancel','fail');
 
 failInitial = false;
 const now = Date.now;
+{
+  update('~/A', {count:1});
+  failInitial = true;
+  await nextEdit('limited');
+  await until(() => $('backup-status').classList.contains('failed'), 'original failed before reconnect');
+  failInitial = false;
+  held = null;
+  hold = 'initial';
+  await updateRemote({connection:'limited'});
+  await until(() => held, 'retry restricted original');
+  held({skipped:true, stored:false});
+  await until(() => $('backup-status').title.includes('上限'), 'retention refusal remains visible');
+  update('~/A', {count:100});
+  await updateRemote({connection:'recovered'});
+  await until(() => writes.length === 3 && writes[2].content === 'limited' &&
+    !$('backup-status').classList.contains('failed'), 'preserved original retries after the limit changes');
+}
 for (const count of [1,2,100]) {
   update('~/A', {count});
   failInitial = true;

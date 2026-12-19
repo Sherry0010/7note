@@ -151,6 +151,73 @@ return (() => {
     command('toggleMode');
   }
   // Edit a different paragraph, then reopen from Markdown without a cached document.
+  for (const [sample, formulas] of [
+    ['系数 \\(x\\)2 次', ['x']],
+    ['[系数 \\(x\\)2026](doc.md)', ['x']],
+    ['| 表达式 |\n| --- |\n| \\(x\\)2 |', ['x']],
+    ['\\(a +\nb\\) 与 $x$$y$', ['a +\nb','x','y']],
+    ['预算 $20，$x$ 为数量，税前 $1,200.50。$y$', ['x','y']],
+    ['预算 $5 and $10，\\$30，$20$ 与 $x,y$，$x$2', ['20','x,y']],
+  ]) {
+    open('formula-' + checks + '.md', sample + '\n\n尾');
+    command('toggleMode');
+    const latex = [...editor.view.dom.querySelectorAll('.math-inline')].map(el => el.dataset.latex);
+    if (JSON.stringify(latex) !== JSON.stringify(formulas)) throw Error('wrong math in ' + sample);
+    append('!');
+    const edited = editor.state.doc;
+    command('toggleMode');
+    open('formula-reopened-' + checks + '.md', source.value);
+    command('toggleMode');
+    if (!edited.eq(editor.state.doc)) throw Error('formula changed on reopen ' + sample);
+    checks++;
+    command('toggleMode');
+  }
+  for (const [sample, marks, inner] of [
+    ['文本内容', ['bold','underline']],
+    ['甲文本乙', ['bold','textColor','textHighlight']],
+    ['甲文本', ['bold','italic','underline','strike','textColor','textHighlight']],
+    ['文本，内容', ['bold','underline']],
+    ['文本内容', ['bold','underline'], '本'],
+    ['甲文本乙', ['bold','textColor'], '文'],
+  ]) {
+    open('marks-' + checks + '.md', sample);
+    command('toggleMode');
+    const from = sample.indexOf('文本') + 1;
+    editor.commands.setTextSelection({from, to:from+2});
+    for (const [i, mark] of marks.entries()) {
+      if (inner && i) editor.commands.setTextSelection({from: sample.indexOf(inner)+1, to: sample.indexOf(inner)+2});
+      editor.commands.setMark(mark, {color:'#388899'});
+    }
+    const edited = editor.state.doc;
+    command('toggleMode');
+    open('marks-reopened-' + checks + '.md', source.value);
+    command('toggleMode');
+    expect(sample, 'no stray asterisks around formatted Chinese');
+    if (!edited.eq(editor.state.doc) || editor.state.doc.nodeAt(sample.indexOf(inner ?? '文本')+1).marks.length !== marks.length) {
+      throw Error('lost combined formatting ' + marks);
+    }
+    command('toggleMode');
+  }
+  open('science.md', '10<sup>−3</sup> H<sub>2</sub>O **<u>文本</u>**内容 ' +
+    '**<span style="color: #ff0000"><mark style="background-color: yellow">彩色</mark></span>**内容 ' +
+    '\x60<sup>9</sup>\x60');
+  command('toggleMode');
+  for (const [selector, value] of [['sup','−3'],['sub','2'],['u strong','文本'],['mark strong','彩色'],['code','<sup>9</sup>']]) {
+    if (editor.view.dom.querySelector(selector)?.textContent !== value) throw Error('wrong inline rendering ' + selector);
+    checks++;
+  }
+  for (const text of ['前*<u>文</u>本*乙', '前**文<u>本</u>**乙', '前~~<u>文</u>~~乙']) {
+    const raw = text + '\n\n<!-- 文 -->';
+    open('legacy-format-' + checks + '.md', raw);
+    if (!editor.view.dom.querySelector('u') || !editor.view.dom.querySelector('strong, em, s')) {
+      throw Error('missing legacy marks ' + text);
+    }
+    editor.view.dispatch(editor.state.tr.insertText('字',2,3));
+    command('toggleMode');
+    expect(raw.replace('文','字'), 'edit legacy formatting without changing the comment');
+    command('toggleMode');
+  }
+  command('toggleMode');
   for (const sample of [
     'a\n\\=', 'a\n\\==', 'a\n\\-', 'a\n\\--',
     '\\# heading', '\\- item', '1\\. item', '\\$x\\$ and $y$ and `$z$`',
@@ -242,6 +309,224 @@ return (() => {
       text = source.value;
     }
     checks++;
+  }
+  if (!source.classList.contains('hidden')) command('toggleMode');
+  for (const text of ['[待办]', '[1] 文中参考\n\n晚些时候 [2]', '[[项目]]', '> [!NOTE]\n> 正文', '普通\r\n\r\n段落\r\n']) {
+    open('literal-' + checks + '.md', text);
+    const original = editor.state.doc;
+    append('!');
+    command('undo');
+    command('toggleMode');
+    expect(text.replaceAll('\r\n', '\n'), 'undo restores literal brackets and line endings');
+    open('literal-reopen-' + checks + '.md', source.value);
+    command('toggleMode');
+    if (!original.eq(editor.state.doc)) throw Error('literal brackets changed to display math');
+    checks++;
+  }
+  open('typed-brackets.md', '');
+  editor.commands.insertContent('[0,1]');
+  command('toggleMode');
+  open('typed-brackets-reopen.md', source.value);
+  command('toggleMode');
+  expect('[0,1]', 'new literal brackets stay text after reopen');
+  for (const sample of ['[待办]', '[[页面]]', '> [!NOTE]\n> 说明']) {
+    open('prefix-' + checks + '.md', sample);
+    editor.commands.insertContentAt(sample.startsWith('>') ? 2 : 1, '甲');
+    command('toggleMode');
+    expect(sample.replace('[', '甲['), 'edit before literal bracket without changing its meaning');
+    command('toggleMode');
+  }
+  open('latex-delimiter.md', '\\[x^2 + y^2\\]');
+  if (editor.state.doc.firstChild.type.name !== 'blockMath') throw Error('legitimate display math lost');
+  checks++;
+  for (const sample of [
+    '正文\n\n<!-- 作者批注 -->\n\n结论',
+    '[1] 文中参考\n\n晚些时候 [2]',
+    '正文<!-- 行内批注 -->结论',
+    '---\ntitle: "示例"\ntags: [example]\n---\n\n结论',
+    '甲[^1]\n\n[^1]: 脚注\n\n结论',
+    '[图][fig]\n\n[fig]: a.png\n\n[unused]: b.png\n\n结论',
+    '<details>\n<summary>说明</summary>\n内容\n</details>\n\n结论',
+    'H<sub>2</sub>O 与 m<sup>2</sup>\n\n结论',
+    '| 样品 | 电压 |\n|:----|---:|\n| a | 3.3 | 校准编号 Q78 |\n| b | 2.9 | 校准编号 V36 |\n\n结论',
+    '表达式 | 含义\n--- | ---\n$P(A|B)$ | 条件概率\n\n结论',
+    '> A | B\n> - | -\n> 1 | 2 | 3\n\n结论',
+    '- [x] 任务\n\n  | A | B |\n  | - | - |\n  | 1 | 2 | 3 |\n\n结论',
+  ]) {
+    open('preserve-' + checks + '.md', sample);
+    append('。');
+    command('toggleMode');
+    expect(sample + '。', 'retain raw Markdown outside an edit');
+    command('toggleMode');
+    command('undo');
+    command('toggleMode');
+    expect(sample, 'restore original source on undo');
+    command('toggleMode');
+    command('redo');
+    command('toggleMode');
+    expect(sample + '。', 'restore original source on redo');
+    command('toggleMode');
+  }
+  open('hidden-comment.md', '甲<!-- 不能删除 -->乙');
+  editor.commands.insertContentAt({ from: 1, to: 3 }, '丙');
+  command('toggleMode');
+  expect('甲<!-- 不能删除 -->乙', 'unsafe edit across a hidden comment is blocked');
+  const indent = shiftKey => source.dispatchEvent(new KeyboardEvent('keydown',
+    {key:'Tab', shiftKey, bubbles:true, cancelable:true}));
+  open('indent.md', '一\n二\n三');
+  source.setSelectionRange(0, 4);
+  indent(false);
+  expect('  一\n  二\n三', 'indent selection ending at next line start');
+  indent(true);
+  expect('一\n二\n三', 'unindent the same selected lines');
+  command('undo');
+  expect('  一\n  二\n三', 'undo multiline unindent in one step');
+  command('redo');
+  expect('一\n二\n三', 'redo unindent');
+  open('mixed-indent.md', '\n\t二\n 三');
+  source.setSelectionRange(0, source.value.length);
+  indent(true);
+  expect('\n二\n三', 'unindent tabs and single spaces without losing a blank first line');
+  source.setSelectionRange(2, 2);
+  indent(false);
+  expect('\n二  \n三', 'insert at caret');
+  command('toggleMode');
+  const annotated = '第一段\r\n\r\n<!-- 保留 -->\r\n\r\n结论';
+  open('enter.md', annotated);
+  editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+  editor.commands.splitBlock();
+  append('新段');
+  command('toggleMode');
+  expect(annotated.replaceAll('\r\n', '\n') + '\n\n新段', 'type after Enter with a hidden comment');
+  command('toggleMode');
+  command('undo');
+  if (editor.state.doc.lastChild.textContent === '') command('undo');
+  command('toggleMode');
+  expect(annotated.replaceAll('\r\n', '\n'), 'undo Enter with CRLF and a hidden comment');
+  const same = Array(5).fill('甲<!-- 注 -->乙');
+  command('toggleMode');
+  open('same.md', same.join('\n\n'));
+  editor.commands.insertContentAt(editor.state.doc.firstChild.nodeSize * 2 + 2, '中');
+  command('toggleMode');
+  same[2] = '甲中<!-- 注 -->乙';
+  expect(same.join('\n\n'), 'edit the middle occurrence without changing any hidden comments');
+  for (const newline of ['\n', '\r\n']) {
+    const outline = ['# 一', '', '~~~sh', '# 注释', '~~~', '', '##### 五', '',
+      '````', '```', '## 仍在代码中', '````', '', '###### 六', '', '## 末尾'];
+    open('outline-' + checks + '.md', outline.join(newline));
+    const headings = [...document.querySelectorAll('#outline-list .nav-item')];
+    if (headings.map(el => el.title).join() !== '一,五,六,末尾') throw Error('incorrect source headings');
+    headings.at(-1).click();
+    if (source.selectionStart !== source.value.indexOf('## 末尾')) throw Error('wrong source heading offset');
+    checks += 2;
+  }
+  {
+    if (source.classList.contains('hidden')) command('toggleMode');
+    const shortcut = (target, code) => target.dispatchEvent(new KeyboardEvent('keydown', {
+      key:code.at(-1), code, metaKey:true, shiftKey:code==='KeyL', altKey:code==='KeyT', bubbles:true, cancelable:true,
+    }));
+    const paragraphs = '第一段\n\n第二段\n\n第三段';
+    open('source-menu.md', paragraphs);
+    source.focus();
+    source.setSelectionRange(5, 8);
+    command('toggleTaskList');
+    expect('第一段\n\n- [ ] 第二段\n\n第三段', 'source task stays on the selected paragraph');
+    shortcut(source,'KeyL');
+    expect(paragraphs, 'shortcut removes the selected task');
+    command('undo');
+    expect('第一段\n\n- [ ] 第二段\n\n第三段', 'undo one task command');
+    command('undo');
+    expect(paragraphs, 'undo adding the task');
+    if (source.selectionStart !== 5 || source.selectionEnd !== 8) throw Error('lost source selection');
+    source.setSelectionRange(5,5);
+    shortcut(source,'KeyT');
+    const table = '第一段\n\n|   |   |   |\n| --- | --- | --- |\n|   |   |   |\n|   |   |   |\n\n第二段\n\n第三段';
+    expect(table, 'source table at the caret');
+    command('undo');
+    expect(paragraphs, 'undo table without switching mode');
+    command('insertTable');
+    expect(table, 'menu and shortcut insert the same table');
+    command('undo');
+    source.setSelectionRange(0, 10);
+    command('toggleTaskList');
+    expect('- [ ] 第一段\n\n- [ ] 第二段\n\n第三段', 'task skips blank lines and a selection ending at the next line');
+
+    const find = document.getElementById('find-input');
+    const query = value => {
+      find.value = value;
+      find.dispatchEvent(new InputEvent('input',{bubbles:true}));
+    };
+    const result = (count, hit) => {
+      const total = document.getElementById('find-count').textContent;
+      const active = [...document.querySelectorAll('.ProseMirror .search-match-active')].map(el=>el.textContent).join('');
+      if (total !== count || (hit !== undefined && hit !== active)) throw Error('find mismatch: '+total+' '+active);
+      checks++;
+    };
+    open('source-search.md', 'İABCD\n\nAB');
+    command('toggleFind');
+    query('ab');
+    result('1 / 2');
+    if (source.selectionStart !== 1 || source.selectionEnd !== 3) throw Error('wrong Unicode source offset');
+    source.focus();
+    type(' AB');
+    result('1 / 3');
+    if (source.selectionStart !== source.value.length) throw Error('source search moved caret during typing');
+    document.getElementById('find-close').click();
+    command('toggleMode');
+    open('render-search.md','连接**测试**完成 İABCD [.*]');
+    command('toggleFind');
+    query('连接测试');
+    result('1 / 1','连接测试');
+    query('ab');
+    result('1 / 1','AB');
+    query('[.*]');
+    result('1 / 1','[.*]');
+    query('完成');
+    append('完成');
+    result('1 / 2','完成');
+    document.getElementById('find-prev').click();
+    result('2 / 2','完成');
+    find.focus();
+    const intact = editor.state.doc;
+    for (const code of ['KeyT','KeyL']) shortcut(find, code);
+    command('toggleTaskList');
+    command('insertTable');
+    if (editor.state.doc !== intact) throw Error('auxiliary input changed the document');
+    document.getElementById('find-close').click();
+    open('math-commands.md','前 $x$ 后');
+    document.querySelector('.math-inline').click();
+    const input = document.querySelector('.math-popover-input');
+    input.value = 'y';
+    command('toggleTaskList');
+    command('insertTable');
+    document.querySelector('.math-popover-btn.primary').click();
+    command('toggleMode');
+    expect('前 $y$ 后', 'auxiliary commands leave an open formula attached');
+  }
+  {
+    if (!source.classList.contains('hidden')) command('toggleMode');
+    const fold = (all = false) => document.querySelector('.heading-fold-btn')
+      .dispatchEvent(new MouseEvent('click', {bubbles:true, altKey:all}));
+    for (const [from,to,all] of [[12,12,true],[12,12,false],[2,12,false],[12,2,false],[2,18,true],[18,2,false]]) {
+      open('fold-'+checks+'.md','ab\n\n# H\n\n## N\n\nbody\n\n# Z\n\nend');
+      editor.commands.setTextSelection({from,to});
+      fold(all);
+      const selection = editor.state.selection;
+      if (!selection.empty || selection.from !== 6 || !document.querySelector('.is-folded-hidden')) {
+        throw Error('unsafe fold '+[from,to,all,selection.from,selection.to]);
+      }
+      editor.commands.insertContent('!');
+      expect('abH!NbodyZend', 'typing after folding only edits the visible parent');
+      command('undo');
+      expect('abHNbodyZend','one undo after folding');
+    }
+    open('fold-outside.md','ab\n\n# H\n\nbody\n\n# Z\n\nend');
+    editor.commands.setTextSelection({from:1,to:3});
+    fold();
+    if (editor.state.selection.from!==1 || editor.state.selection.to!==3) throw Error('unrelated selection moved');
+    editor.commands.selectAll();
+    if (document.querySelector('.is-folded-hidden')) throw Error('select all includes hidden text');
+    checks+=2;
   }
   return checks + ' tab history and Markdown round-trip checks passed';
 })()

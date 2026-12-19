@@ -44,10 +44,29 @@ await wait(150);
 check(await disk('joined.md') === 'abc','save waits for a newly queued import');
 b(true);
 await until(async () => ordered(await disk('joined.md')) && !dirty(),'one save includes both images');
+for (const resave of [false, true]) {
+  const file = 'saveDuringRead' + resave + '.md';
+  await open(file);
+  const finish = delayed('A');
+  cmd('save');
+  editor.commands.insertContentAt(1, 'updated-');
+  if (resave) cmd('save');
+  finish(true);
+  if (resave) {
+    await until(async () => {
+      const saved = await disk(file);
+      return !dirty() && saved.includes('updated-abc') && saved.includes('![A.png]') && !saved.includes(';7note=');
+    }, 'repeat save while importing persists requested text with image');
+  } else {
+    await until(() => md().includes('![A.png]') && $('toast-text').textContent.includes('重新保存'), 'edit during import asks for explicit retry');
+    check(await disk(file) === 'abc', 'no implicit save of later typing during import');
+  }
+}
 await open('retry.md');
 const c = delayed('A');
 cmd('save');
 const d = delayed('B');
+cmd('save');
 c(true);
 await wait(100);
 d(false);
@@ -111,4 +130,202 @@ cmd('openFiles',[(await fixture({file:'ReadMoved.md'})).file]);
 await fixture({release:true});
 await until(()=>source.value==='next' && sel('.active.tab-item').title.includes('ReadMoved.md'), 'move during reload');
 check(document.querySelectorAll('.tab-item').length === before+2,'one tab after reload');
+
+$('toggle-auto-reload').click();
+const file = 'Queued.md';
+cmd('openFiles',[(await fixture({file,text:'original'})).file]);
+await fixture({hold:'saveFile'});
+edit('first');
+cmd('save');
+await until(async ()=>(await fixture()).held, 'hold local write');
+edit('second');
+cmd('save');
+edit('third, unsaved');
+select(0);
+await fixture({release:true});
+await until(async () => await disk(file) === 'second', 'queued local save writes submitted bytes to the original tab');
+last();
+check(dirty() && source.value === 'third, unsaved', 'later local edits survive and stay dirty');
+await fixture({hold:'saveFile'});
+cmd('save');
+await until(async ()=>(await fixture()).held, 'hold local write before external change');
+edit('queued before external change');
+cmd('save');
+await fixture({file,text:'external',release:true});
+await until(prompt, 'conflict on first write blocks the pending save');
+await closeDialog('ssh-change-keep');
+check(await disk(file) === 'external' && source.value === 'queued before external change' && dirty(), 'no overwrite after failure');
+
+// Changing the destination needs a new choice, not a replay to a different path.
+const handler = window.webkit.messageHandlers.sevenNote;
+const send = handler.postMessage.bind(handler);
+let choose;
+handler.postMessage = msg => {
+  if (msg.action === 'saveFile' && msg.payload.forceSaveAs) choose = () => send(msg);
+  else send(msg);
+};
+await fixture({panel:'Copy/Queued.md'});
+cmd('saveAs');
+await until(() => choose, 'hold destination selection');
+edit('after save as');
+cmd('save');
+choose();
+await until(async () => await disk('Copy/Queued.md') === 'queued before external change', 'save as writes first submitted text');
+await wait(150);
+check(await disk(file) === 'external' && await disk('Copy/Queued.md') === 'queued before external change' &&
+  source.value === 'after save as' && dirty(), 'ordinary save cannot follow a pending destination change');
+handler.postMessage = send;
+cmd('syncPreferences',{watchLocalFiles:false});
+const legacy = (await fixture({file:'Legacy.md',text:'original'})).file;
+delete legacy.revision;
+cmd('openFiles',[legacy]);
+await fixture({hold:'readFile'});
+edit('first legacy');
+cmd('save');
+await until(async ()=>(await fixture()).held, 'hold local baseline check');
+edit('second legacy');
+cmd('save');
+edit('unrequested legacy');
+await fixture({release:true});
+await until(async () => await disk('Legacy.md') === 'second legacy' && dirty() &&
+  source.value === 'unrequested legacy', 'baseline check retains queued save without including later edits');
+
+const imageName = 'cloud?#.png';
+const encoded = encodeURIComponent(imageName);
+await fixture({file:imageName, image:png});
+const links = '![query](' + encoded + '?v=2)\n\n![fragment](' + root + '/' + encoded + '#icon)';
+cmd('openFiles',[(await fixture({file:'Links.md',text:links})).file]);
+cmd('toggleMode');
+const displayed = () => [...document.querySelectorAll('.ProseMirror .image-node img')];
+await until(() => displayed().length === 2 && displayed().every(img => img.naturalWidth === 1),
+  'relative and absolute image paths ignore query and fragment while decoding the filename');
+cmd('toggleMode');
+edit(links + '\n\n<img src="' + encoded + '?a=1&amp;b=2#icon">');
+cmd('organizeImages');
+await until(() => $('images-apply') && !$('images-apply').disabled, 'preview images with URL parameters');
+check($('images-count').textContent.includes('本地 3'), 'all three references resolve to the same source');
+sel('#image-organizer [value=move]').click();
+sel('#images-risk input').click();
+$('images-apply').click();
+await until(async () => !(await fixture()).paths.includes(imageName) && !document.body.inert, 'verify parsed URLs before moving');
+const asset = './Links.assets/' + encoded;
+check(await disk('Links.md') === '![query](' + asset + '?v=2)\n\n![fragment](' + asset + '#icon)\n\n<img src="' +
+  asset + '?a=1&amp;b=2#icon">', 'move preserves URL parameters and raw HTML entities');
+select(0);
+await until(() => source.value === 'remote0', 'open the simulated SSH document');
+edit('![relative](' + encoded + '?v=3)\n\n![absolute](/dir/' + encoded + '#icon)');
+cmd('toggleMode');
+const remoteURLs = displayed().map(img => new URL(img.src));
+check(remoteURLs.length === 2 && remoteURLs.every(url => url.protocol === 'remoteimg:' && url.searchParams.get('host') === 'first') &&
+  remoteURLs[0].searchParams.get('path') === '/' + imageName && remoteURLs[1].searchParams.get('path') === '/dir/' + imageName,
+  'SSH image requests use only the decoded path and the active connection');
+{
+  const paste = (html, names, plain='') => {
+    const files = names.map(name=>new File([Uint8Array.from(atob(png),c=>c.charCodeAt(0))],name,{type:'image/png'}));
+    const event = new Event('paste',{bubbles:true,cancelable:true});
+    Object.defineProperty(event,'clipboardData',{value:{
+      files, items:files.map(file=>({type:file.type,getAsFile:()=>file})),
+      getData:type=>type==='text/html'?html:type==='text/plain'?plain:'',
+    }});
+    editor.view.dom.dispatchEvent(event);
+  };
+  await open('Mixed.md','首旧尾');
+  editor.commands.setTextSelection({from:2,to:3});
+  const html = '<p><strong>前文</strong><img src="cid:a" alt="图" title="样例"><em>后文</em></p>';
+  paste(html,['one.png'],'前文后文');
+  await until(()=>md().includes(';7note='), 'read mixed paste');
+  check(editor.state.doc.textContent==='首前文后文尾' && displayed().length===1 &&
+    displayed()[0].alt==='图' && displayed()[0].title==='样例' &&
+    sel('.ProseMirror strong')?.textContent==='前文' && sel('.ProseMirror em')?.textContent==='后文', 'preserve rich text and replace only the image');
+  cmd('undo');
+  check(md()==='首旧尾', 'undo the entire mixed paste');
+  cmd('redo');
+  cmd('save');
+  await until(async () => (await disk('Mixed.md')).includes('./Mixed.assets/'), 'extract the imported image from mixed content');
+  const written = await disk('Mixed.md');
+  check(!written.includes('cid:') && !written.includes(';7note=') && written.indexOf('前文')>0 &&
+    written.indexOf('前文')<written.indexOf('Mixed.assets') && written.indexOf('Mixed.assets')<written.indexOf('后文'), 'mixed paste preserved in Markdown');
+  await open('Two.md','abc');
+  paste('<p>左<img src="cid:a">中<img src="cid:b">右</p>', ['A.png','B.png']);
+  select(0);
+  await wait(160);
+  last();
+  await until(()=>ordered(md()) && editor.state.doc.textContent==='abc左中右', 'mixed paste keeps file order and belongs to original tab');
+  const original = editor.state.doc;
+  paste(html,['one.png','two.png']);
+  await wait(100);
+  check(editor.state.doc===original && $('toast-text').textContent.includes('分别粘贴'), 'reject ambiguous image mapping without discarding text');
+  paste('<p>前文<img>后文</p>',['one.png'],'前文后文');
+  await wait(100);
+  check(editor.state.doc===original, 'missing image position cannot erase clipboard text');
+}
+{
+  const mouse = (node, type, clientX = 0) => node.dispatchEvent(new MouseEvent(type, {bubbles:true, cancelable:true, clientX}));
+  const handle = () => sel('.image-handle-e');
+  const width = () => editor.state.doc.firstChild.firstChild.attrs.width;
+  const first = document.querySelectorAll('.tab-item').length;
+  for (const [file,size] of [['one',150],['two',200]]) {
+    await fixture({file:file+'.png',image:png});
+    cmd('openFiles',[(await fixture({file:file+'.md',text:'<img src="'+file+'.png" width="'+size+'">'})).file]);
+  }
+  await until(() => displayed()[0]?.offsetWidth===200, 'second image loaded');
+  mouse(handle(),'mousedown');
+  mouse(window,'mousemove',90);
+  check(displayed()[0].offsetWidth===290, 'image preview follows the drag');
+  select(first);
+  mouse(window,'mousemove',110);
+  mouse(window,'mouseup',110);
+  check(width()===150 && displayed()[0].offsetWidth===150 && !dirty() && !editor.can().undo(), 'reused image view does not resize another tab');
+  last();
+  check(width()===200 && displayed()[0].offsetWidth===200 && !dirty() && !editor.can().undo(), 'cancelled image drag leaves the original tab clean');
+  mouse(handle(),'mousedown');
+  mouse(window,'mousemove',40);
+  mouse(window,'mouseup',40);
+  check(width()===240, 'resize a single image');
+  cmd('undo');
+  check(width()===200, 'one undo restores width');
+  mouse(handle(),'dblclick');
+  check(width()===null, 'double click restores natural size');
+  for (const text of ['![one](one.png)','<img src="two.png" width="1600">','<img src="one.png" width="50%">']) {
+    cmd('openFiles',[(await fixture({file:'width'+checks+'.md',text})).file]);
+    const initial = editor.state.doc;
+    const style = displayed()[0].style.width;
+    mouse(handle(),'mousedown');
+    mouse(window,'mouseup');
+    mouse(handle(),'mousedown');
+    mouse(window,'mousemove',-35);
+    mouse(window,'mousemove',0);
+    mouse(window,'mouseup');
+    check(editor.state.doc===initial && displayed()[0].style.width===style && !editor.can().undo(), 'no resize after click or return to start '+text);
+  }
+  const imageText = '<img src="one.png" width="50%">\n\n<img src="one.png" style="width:10em; border:none;">\n\n' +
+    '<img src="one.png" width="11unknown">\n\n尾';
+  const imageFile = 'relative-size.md';
+  cmd('openFiles',[(await fixture({file:imageFile,text:imageText})).file]);
+  const [percent, em, unknown] = displayed();
+  await until(()=>unknown?.naturalWidth === 1,'relative image fixture loaded');
+  const half = () => Math.abs(percent.offsetWidth - percent.closest('p').clientWidth/2) <= 1;
+  check(half() && em.offsetWidth === 10 * parseFloat(getComputedStyle(em).fontSize) &&
+    unknown.offsetWidth === 1, 'percent and em units resolve against text layout and unknown units stay automatic');
+  const initialWidth = percent.offsetWidth;
+  mouse(handle(),'mousedown');
+  mouse(window,'mousemove',30);
+  check(percent.offsetWidth === initialWidth + 30, 'percent resize preview uses the displayed width');
+  mouse(window,'mouseup',30);
+  check(width() === initialWidth + 30, 'explicit resize commits pixels');
+  cmd('undo');
+  check(width() === '50%' && half(), 'undo restores relative sizing');
+  const secondHandle = document.querySelectorAll('.image-handle-e')[1];
+  const pixels = em.offsetWidth + 25;
+  mouse(secondHandle,'mousedown');
+  mouse(window,'mousemove',25);
+  mouse(window,'mouseup',25);
+  cmd('save');
+  await until(async () => (await disk(imageFile)) === imageText.replace('10em',pixels+'px') && !dirty(),
+    'resize only the intended style while preserving the other image and declarations');
+  cmd('undo');
+  editor.commands.insertContentAt(editor.state.doc.content.size-1,'!');
+  cmd('save');
+  await until(async () => (await disk(imageFile)) === imageText+'!' && !dirty(), 'editing another paragraph preserves units after undo');
+}
 return checks + ' image queue and move checks passed';

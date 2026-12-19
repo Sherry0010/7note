@@ -5,6 +5,13 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+// Intercept only the two swap calls under test. Other operations use Darwin unchanged.
+private var onSwap: ((String) -> Int32?)?
+func renamex_np(_ from: String, _ to: String, _ flag: UInt32) -> Int32 {
+    if flag == UInt32(RENAME_SWAP), let result = onSwap?(to) { return result }
+    return Darwin.renamex_np(from, to, flag)
+}
+
 @main
 struct LocalFileStoreTests {
     typealias Row = [String: Any]
@@ -71,6 +78,9 @@ struct LocalFileStoreTests {
         try seed("记录/记录.md", "different document")
         let disk = try LocalFileStore.read(url(note))!
         check(disk["revision"] as? String == LocalFileStore.digest(Data(original.utf8)), "raw revision")
+        try seed("bom.md", "\u{feff}# Heading\r\n")
+        try save("bom.md", "# New heading\r\n")
+        check(try Data(contentsOf: url("bom.md")) == Data("\u{feff}# New heading\r\n".utf8), "keep original UTF-8 byte order mark")
         try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url(note).path)
         try save(note, "ordinary edit")
         check(try read(note) == "ordinary edit" && !exists("记录.assets"), "no assets for plain text")
@@ -164,6 +174,26 @@ struct LocalFileStoreTests {
         check(again["already"] as? Int == 3, "images already in destination counted")
         try save(note,organized,repeated,chosen)
         check(try read(note) == organized && files.contentsOfDirectory(atPath:url("images").path).count == 3, "idempotent organize")
+
+        try seed("a/plot?#.svg", svg("purple"))
+        let encoded = "a/plot%3F%23.svg?size=2#detail"
+        let fileURL = url("images/x.svg").absoluteString + "?v=1"
+        let attribute = "a/x.s&#118;g&#63;v=2&amp;q=&quot;ok&quot;#icon"
+        let queryText = "![a](\(encoded)) ![b](\(abs)#b) ![c](\(fileURL))\n<img src=\"\(attribute)\">\n![d][ref]\n\n[ref]: <a/x.svg?x=a b#d> \"title\""
+        var queryRefs = references(queryText, [encoded, abs + "#b", fileURL, attribute, "[ref]"])
+        queryRefs[3]["src"] = "a/x.svg?v=2&q=\"ok\"#icon"
+        queryRefs[4]["reference"] = true
+        queryRefs[4]["src"] = "a/x.svg?x=a b#d"
+        queryRefs[4]["title"] = "title"
+        let queryStore = try ImageAssetStore(document:url(note), request:[
+            "organize":approved(note, queryRefs, chosen), "images":queryRefs])
+        let rewritten = try queryStore.prepare(queryText)
+        check(exists("images/plot?#.svg") && rewritten.hasPrefix("![a](./images/plot%3F%23.svg?size=2#detail) ![b](./images/x-2.svg#b) ![c](./images/x.svg?v=1)"),
+              "resolve relative, absolute and file URLs before decoding the filename")
+        check(rewritten.contains("<img src=\"./images/x.svg&#63;v=2&amp;q=&quot;ok&quot;#icon\">") &&
+              queryStore.imagePaths[3] == "./images/x.svg?v=2&q=\"ok\"#icon", "preserve raw HTML escapes and verify the decoded URL")
+        check(rewritten.hasSuffix("![d](<./images/x.svg?x=a b#d> \"title\")\n\n[ref]: <a/x.svg?x=a b#d> \"title\""), "query on shared reference")
+
         try seed("项目 1#50%.md","")
         try save("项目 1#50%.md",body,paste)
         check(try read("项目 1#50%.md").contains("./项目%201%2350%25.assets/image-1.png"),"encoded destination")
@@ -314,6 +344,28 @@ struct LocalFileStoreTests {
         check(results.first?["saved"] as? Bool == true && results.last?["conflict"] as? Bool == true,
               "queued writes from a stale window never overwrite the first")
         check(try read("race.md") == "first", "first confirmed save preserved")
+
+        var change = try baseline("race.md")
+        change["content"] = "mine"
+        onSwap = { _ in errno = ENOTSUP; return -1 }
+        let unsupported = LocalFileStore.save(change, to: destination)
+        onSwap = nil
+        check(try unsupported["saved"] as? Bool == false && read("race.md") == "first" &&
+              (unsupported["error"] as? String)?.contains("另存") == true, "no destructive fallback on unsupported volumes")
+        var swaps = 0
+        onSwap = { path in
+            precondition(path == destination.path)
+            swaps += 1
+            try! Data((swaps == 1 ? "other" : "third").utf8).write(to: destination)
+            return nil
+        }
+        let rollback = LocalFileStore.save(change, to: destination)
+        onSwap = nil
+        check(try swaps == 2 && rollback["saved"] as? Bool == false && read("race.md") == "other",
+              "rollback restores the displaced file")
+        let recovery = try files.contentsOfDirectory(atPath: root.path).first { $0.hasPrefix(".7note-") }
+        check(try recovery.map { try read($0) == "third" && (rollback["error"] as? String)?.contains($0) == true } == true,
+              "in-place edit during rollback has a reported recovery file")
 
         // A watcher must re-arm after an external editor performs atomic rename.
         var changed = Set<String>()

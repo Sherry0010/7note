@@ -30,7 +30,16 @@ final class SessionStore {
     private func readRoot(ifDamaged: ((Data) -> Void)? = nil) -> [String: Any]? {
         do {
             let data = try Data(contentsOf: fileURL)
-            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return root }
+            if var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                // Migrate before any window can replace the legacy session, even a new window.
+                if root["windows"] == nil, let tabs = root["tabs"] as? [[String: Any]] {
+                    var main: [String: Any] = ["windowId": "main", "tabs": tabs.map(Self.recoveryEntry)]
+                    main["activeTabId"] = root.removeValue(forKey: "activeTabId")
+                    root.removeValue(forKey: "tabs")
+                    root["windows"] = [main]
+                }
+                return root
+            }
             guard let ifDamaged else { return nil }
             ifDamaged(data)
             return [:]
@@ -66,13 +75,7 @@ final class SessionStore {
         lock.lock()
         defer { lock.unlock() }
         guard let root = readRoot() else { return [] }
-        if let windows = root["windows"] as? [[String: Any]], !windows.isEmpty {
-            return windows.compactMap { $0["windowId"] as? String }
-        }
-        if let tabs = root["tabs"] as? [[String: Any]], !tabs.isEmpty {
-            return ["main"]
-        }
-        return []
+        return (root["windows"] as? [[String: Any]])?.compactMap { $0["windowId"] as? String } ?? []
     }
 
     private func preferences(in root: [String: Any]) -> [String: Any] {
@@ -122,12 +125,6 @@ final class SessionStore {
             return merged.isEmpty ? nil : merged
         }
 
-        // Legacy single-window session migration
-        if windowId == "main", let tabs = root["tabs"] as? [[String: Any]] {
-            var session = root.merging(merged) { _, latest in latest }
-            session["tabs"] = tabs.map(Self.recoveryEntry)
-            return session
-        }
         return nil
     }
 
@@ -235,8 +232,5 @@ final class SessionStore {
             windows.append(entry)
         }
         root["windows"] = windows
-        // Clean legacy top-level keys after migration
-        root.removeValue(forKey: "tabs")
-        root.removeValue(forKey: "activeTabId")
     }
 }

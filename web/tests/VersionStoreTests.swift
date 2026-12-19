@@ -106,6 +106,31 @@ struct VersionStoreTests {
         _ = try store.handle(different)
         check(try list("local:/plan.md").count == 3, "changed text and explicit manual versions stay distinct")
         check(try store.handle(organize)["skipped"] as? Bool == true, "intervening records do not defeat retry deduplication")
+        let aged = "local:/long-lived.md"
+        try create(aged, "unchanged")
+        time.addTimeInterval(31 * 86_400)
+        try create(aged, "unchanged", "initial")
+        try create(aged, "today")
+        let retained = try list(aged)
+        check(try retained.count == 2 && read(aged, retained[1]["id"] as! String)["content"] as? String == "unchanged",
+              "reopening after expiry protects the original through the next automatic backup")
+        let delayed = "local:/retry.md"
+        let latest = try create(delayed, "new text")["version"] as! Row
+        var original: Row = ["op": "create", "kind": "initial", "key": delayed, "content": "old text",
+                             "before": latest["createdAt"]!, "limits": ["count": 1]]
+        mustFail({ try store.handle(original) }, "a delayed original cannot replace the only later backup")
+        check(try list(delayed).map { $0["id"] as! String } == [latest["id"] as! String], "keep newest on failed insertion")
+        original["limits"] = ["count": 2]
+        _ = try store.handle(original)
+        check(try list(delayed).map { $0["kind"] as! String } == ["auto", "initial"], "recover original behind the newer edit")
+        check(try create(delayed, "new text")["skipped"] as? Bool == true, "retry does not change the latest content")
+        let recent = try store.handle(["op": "documents"])["documents"] as! [Row]
+        check(recent.first?["title"] as? String == "Test" && recent.first?["key"] as? String == delayed, "keep latest document metadata")
+        let quota = "local:/quota.md"
+        let current = try create(quota, String(repeating: "Y", count: 600_000))["version"] as! Row
+        mustFail({ try store.handle(["op":"create", "key":quota, "kind":"initial", "content":String(repeating:"Q", count:600_000),
+                                     "before":current["createdAt"]!, "limits":["mb":1]]) }, "late original cannot use newer snapshot's space")
+        check(try list(quota).first?["id"] as? String == current["id"] as? String, "newest snapshot survives quota rollback")
         let blocked = root.appendingPathComponent("blocked", isDirectory: true)
         try fm.createDirectory(at: blocked, withIntermediateDirectories: true)
         try Data().write(to: blocked.appendingPathComponent("snapshots"))

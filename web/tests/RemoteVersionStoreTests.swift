@@ -27,14 +27,25 @@ struct RemoteVersionStoreTests {
             do { _ = try action(); preconditionFailure(label) } catch { checks += 1 }
         }
 
+        var failMetadata = false
+        var elapsedDays = 0
         let remote = RemoteVersionStore { host, script, payload, _ in
             precondition(host == "test:channel" && payload["key"] == nil)
             precondition(["list", "documents", "read", "create"].contains(payload["op"] as! String))
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             let clock = (payload["path"] as? String)?.hasPrefix("/late-") == true
-                ? "import time; time.time = lambda: 1750000000.0\n" : ""
-            task.arguments = ["-I","-B","-X","utf8","-c",clock + script]
+                ? "import time; time.time = lambda: 1750000000.0 + \(elapsedDays) * 86400\n" : ""
+            let fault = failMetadata ? """
+            import errno, os
+            replace = os.replace
+            def inject(src, dst):
+                if dst.endswith('/document.json'):
+                    raise OSError(errno.ENOSPC, 'simulated disk full')
+                return replace(src, dst)
+            os.replace = inject
+            """ : ""
+            task.arguments = ["-I","-B","-X","utf8","-c",clock + fault + "\n" + script]
             let input = Pipe(), output = Pipe()
             task.standardInput = input
             task.standardOutput = output
@@ -69,11 +80,58 @@ struct RemoteVersionStoreTests {
             mustFail({ try call(op, prefix) }, "obsolete operation refused before transport")
         }
         check(!fm.fileExists(atPath: server.path), "no remote directory before a normal operation")
+        let unused = root.appendingPathComponent("unused/backups")
+        check(try (call("list", a, ["backupPath":unused.path])["versions"] as? [Row])?.isEmpty == true,
+              "query missing store without initializing it")
+        mustFail({try call("read", a, ["backupPath":unused.path, "id":"missing"])}, "read missing store")
+        check(!fm.fileExists(atPath:unused.deletingLastPathComponent().path), "no parent directory on query")
+        try fm.createDirectory(at:unused, withIntermediateDirectories:true)
+        check(try (call("list", a, ["backupPath":unused.path])["versions"] as? [Row])?.isEmpty == true,
+              "empty directory has empty history")
+        check(try (call("documents", prefix, ["backupPath":unused.path])["documents"] as? [Row])?.isEmpty == true,
+              "empty document list")
+        check(try fm.contentsOfDirectory(atPath:unused.path).isEmpty, "queries leave no marker or subfolders")
         let text = "# 远程文档\n\n你好 📝\r\n![图片](./a.png)\n"
         try create(a, text, "initial")
         check(try create(a, text)["skipped"] as? Bool == true, "dedup adjacent automatic backups")
+        let documents = server.appendingPathComponent("documents")
+        let infoA = try fm.contentsOfDirectory(at: documents, includingPropertiesForKeys: nil).first!
+            .appendingPathComponent("document.json")
+        failMetadata = true
+        mustFail({try create(b, text, "beforeOverwrite")}, "fail first metadata commit for B")
+        failMetadata = false
+        check(try list(b).isEmpty, "no partial history after first commit fails")
+        check(try (call("documents", prefix)["documents"] as? [Row])?.count == 1, "ignore uncommitted B")
+        let versionsB = try fm.contentsOfDirectory(at: documents, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent != infoA.deletingLastPathComponent().lastPathComponent }!
+            .appendingPathComponent("versions")
+        func checkBlockedCleanup() throws {
+            try fm.setAttributes([.posixPermissions:0o100], ofItemAtPath:versionsB.path)
+            defer { try? fm.setAttributes([.posixPermissions:0o700], ofItemAtPath:versionsB.path) }
+            mustFail({try call("list", b)}, "cannot assume an unreadable history is empty")
+            mustFail({try call("documents", prefix)}, "document list cannot ignore unreadable versions")
+            mustFail({try create(a, "next", "auto", ["count":1])}, "do not prune a shared snapshot without all references")
+        }
+        try checkBlockedCleanup()
+        try create(a, "temporary", "auto", ["count":1])
+        try create(a, text, "auto", ["count":1])
+        check(try list(a).count == 1, "incomplete B does not block new A versions")
+        try create(b, text, "manual")
+        let manual = try list(b).first!["id"] as! String
+        try checkBlockedCleanup()
+        check(try call("read", b, ["id":manual])["content"] as? String == text, "shared manual snapshot survives failed cleanup")
+        check(try list(a).count == 1, "failed cleanup did not commit a partial new version")
         try create(a, text, "manual")
-        try create(b, text, "beforeOverwrite")
+        check(try list(a).count == 2, "backup resumes when permissions are restored")
+        check(try list(b).count == 1, "retry an interrupted first backup")
+
+        let heldInfo = root.appendingPathComponent("held.json")
+        try fm.moveItem(at: infoA, to: heldInfo)
+        mustFail({try call("list", a)}, "missing metadata with versions is not an empty history")
+        mustFail({try create(a, "other")}, "never recreate missing metadata over existing records")
+        mustFail({try create(b, "other")}, "do not prune with incomplete reference counts")
+        check(!fm.fileExists(atPath:infoA.path), "missing metadata is not silently rewritten")
+        try fm.moveItem(at: heldInfo, to: infoA)
         check(!fm.fileExists(atPath:local.path), "no snapshots or local SQLite for SSH")
         check(try list(a).count == 2 && snapshots().count == 1, "dedup bytes across documents")
         let id = try list(a).first!["id"] as! String
@@ -82,6 +140,21 @@ struct RemoteVersionStoreTests {
         check(try (call("documents", prefix)["documents"] as? [Row])?.count == 2, "remote document list")
         check(try fm.attributesOfItem(atPath:server.path)[.posixPermissions] as? Int == 0o700, "private root")
         check(try fm.attributesOfItem(atPath:snapshots()[0].path)[.posixPermissions] as? Int == 0o600, "private snapshot")
+        let held = root.appendingPathComponent("held")
+        let shard = snapshots()[0].deletingLastPathComponent()
+        try fm.moveItem(at:shard, to:held)
+        mustFail({try call("read", a, ["id":id])}, "missing blob directory")
+        check(!fm.fileExists(atPath:shard.path), "read cannot create a snapshot shard")
+        try fm.moveItem(at:held, to:shard)
+        let versions = infoA.deletingLastPathComponent().appendingPathComponent("versions")
+        try fm.moveItem(at:versions, to:held)
+        mustFail({try call("list", a)}, "missing versions directory")
+        check(!fm.fileExists(atPath:versions.path), "list cannot create a versions directory")
+        try fm.moveItem(at:held, to:versions)
+        try fm.setAttributes([.posixPermissions:0o755], ofItemAtPath:versions.path)
+        mustFail({try call("list", a)}, "reject readable but non-private versions directory")
+        try fm.setAttributes([.posixPermissions:0o700], ofItemAtPath:versions.path)
+        check(try call("read", a, ["id":id])["content"] as? String == text, "read existing private history after repair")
         try Data("broken".utf8).write(to:snapshots()[0])
         mustFail({try call("read", a, ["id":id])}, "corrupt content refused")
         try create(a, text)
@@ -96,6 +169,7 @@ struct RemoteVersionStoreTests {
             let retry: Row = ["kind":"initial", "content":"original", "before":latest["createdAt"]!,
                               "limits":["count":count]]
             let result = try call("create", doc, retry)
+            check(result["stored"] as? Bool == (count > 1), "distinguish retention refusal from a stored original")
             check(try call("create", doc, retry)["skipped"] as? Bool == true, "lost retry reply is idempotent")
             let history = try list(doc)
             check(history.count == min(count, 2) + 1 && history.first?["id"] as? String == latest["id"] as? String,
@@ -112,7 +186,8 @@ struct RemoteVersionStoreTests {
             let doc = prefix + "/late-no-reply-" + kind
             let latest = try create(doc, "newest", "auto")["version"] as! Row
             let retry: Row = ["kind":kind, "content":"older", "retry":true, "limits":["count":1]]
-            check(try call("create", doc, retry)["skipped"] as? Bool == true, "no receipt: protect the only newer snapshot")
+            let denied = try call("create", doc, retry)
+            check(denied["stored"] as? Bool == false && denied["version"] == nil, "never acknowledge the wrong version")
             check(try call("read", doc, ["id":latest["id"]!])["content"] as? String == "newest", "recover unacknowledged edits")
             try call("create", doc, ["kind":kind, "content":"older", "retry":true, "limits":["count":2]])
             let history = try list(doc)
@@ -127,6 +202,18 @@ struct RemoteVersionStoreTests {
         check(try call("create", edited, late)["skipped"] as? Bool == true, "shared original cannot evict latest under reduced quota")
         check(try call("read", edited, ["id":recent["id"]!])["content"] as? String == big + "edited", "keep latest despite quota")
         check(try list(shared).count == 1, "keep manual version of shared source")
+        for (i, sample) in [("original", false), ("original", true), ("older", true)].enumerated() {
+            let doc = prefix + "/late-age-\(i).md"
+            try create(doc, sample.0)
+            elapsedDays += 31
+            let request: Row = ["kind":"initial", "content":"original", "retry":sample.1]
+            let original = try call("create", doc, request)
+            check(original["stored"] as? Bool == true, "aged originals confirmed even after retry")
+            try create(doc, "edited")
+            let history = try list(doc)
+            check(try history.count == 2 && call("read", doc, ["id":history[1]["id"]!])["content"] as? String == "original",
+                  "read the original after automatic cleanup")
+        }
         try create(a, big, "manual", ["mb":1])
         mustFail({try create(b, big + "more", "auto", ["mb":1])}, "quota does not evict protected versions")
         check(try list(b).count == 1, "quota rollback")
@@ -153,8 +240,7 @@ struct RemoteVersionStoreTests {
         check(try Data(contentsOf:receipt) == Data("retained".utf8), "old receipt unaffected")
         let other = root.appendingPathComponent("other")
         let empty = try call("documents", prefix, ["backupPath":other.path])["documents"] as! [Row]
-        check(empty.isEmpty && !fm.fileExists(atPath:other.appendingPathComponent("imports").path),
-              "changing backup paths neither uploads old content nor creates receipts")
+        check(empty.isEmpty && !fm.fileExists(atPath:other.path), "listing another path creates nothing")
         for kind in ["beforeOverwrite", "beforeReload"] {
             let protected = try store.handle(["op":"create","key":"local:/b.md","content":kind,
                                               "kind":kind, "preserveLegacySSH":true])

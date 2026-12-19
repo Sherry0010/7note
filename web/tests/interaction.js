@@ -44,6 +44,10 @@ check($('toast-text').textContent.includes('正在检查'), 'checking from the a
 const available = {ok:true,hasUpdate:true,latestVersion:'9.0.0',canAutoInstall:true,downloadUrl:'offline',sha256:'f'.repeat(64)};
 receive(checksInFlight[1],available);
 await wait(60);
+const tabCount = () => document.querySelectorAll('.tab-item').length;
+const initialTabs = tabCount();
+cmd('newTab');
+check(tabCount()===initialTabs && $('update-modal-overlay').contains(document.activeElement), 'update dialog blocks document commands');
 $('btn-update-install').click();
 check(download && $('btn-update-install').disabled, 'download started');
 cmd('updateProgress', 0.999);
@@ -77,25 +81,27 @@ $('btn-check-updates').click();
 receive(checksInFlight.at(-1), {...available, canAutoInstall:false, manualReason:'location', downloadUrl:'manual'});
 await until(() => $('update-progress-text').textContent.includes('替换') && $('update-progress-text').textContent.includes('保留两者'), 'explain how to replace a copy that cannot be updated in place');
 cmd('syncPreferences', {language:'en'});
+check(sel('.theme-card-name').textContent === 'Paper Plum' && $('btn-focus-mode').title.startsWith('Focus Mode'),
+  'theme and focus labels follow English');
 check($('btn-update-install').textContent === 'Download' && $('update-progress-text').textContent.includes('Keep Both'), 'a language change cannot relabel a manual download as an in-app update');
 cmd('syncPreferences', {language:'zh'});
 $('btn-update-install').click();
-await until(() => $('update-modal-overlay').classList.contains('hidden'), 'manual download leaves no progress dialog');
+await until(() => !$('update-modal-overlay').open, 'manual download leaves no progress dialog');
 cmd('checkUpdates');
 receive(checksInFlight.at(-1), {...available});
-await until(() => !$('update-modal-overlay').classList.contains('hidden'), 'another check after manual download');
+await until(() => $('update-modal-overlay').open, 'another check after manual download');
 $('btn-update-install').click();
 receive(download, null, 'test download failed');
 await until(() => !$('btn-update-install').disabled && $('update-progress-text').offsetHeight &&
   $('update-progress-text').textContent.includes('test download failed'), 'installer failure is visible and retryable');
 $('btn-update-install').click();
 receive(download, {ok:true, restarting:true});
-await until(() => $('update-modal-overlay').classList.contains('hidden') && cancellations === 1, 'release the modal before the save prompt without cancelling staging');
+await until(() => !$('update-modal-overlay').open && cancellations === 1, 'release the modal before the save prompt without cancelling staging');
 cmd('updateRestartCancelled');
 check($('toast-text').textContent.includes('更新已取消'), 'report cancellation of the staged update');
 cmd('checkUpdates');
 receive(checksInFlight.at(-1), {...available});
-await until(() => !$('update-modal-overlay').classList.contains('hidden') && !$('btn-update-install').disabled, 'cancelled restart can be retried');
+await until(() => $('update-modal-overlay').open && !$('btn-update-install').disabled, 'cancelled restart can be retried');
 $('btn-update-close').click();
 handler.postMessage = forward;
 
@@ -154,6 +160,30 @@ transferEvent('paste',{items:[],getData:type => type === 'text/plain' ? 'sample'
 check(editor.state.doc.firstChild.type.name === 'codeBlock' && editor.state.doc.firstChild.textContent === 'const a=1;sample\nconst b=2;', 'ordinary code paste still works');
 cmd('save');
 await until(async () => (await fixture({file:'Code.md'})).file.content === before.replace('1;', '1;sample'), 'saved code stays inside one fence');
+{
+  const paste = text => transferEvent('paste',{items:[],getData: type => type === 'text/plain' ? text : ''});
+  for (const [i, text] of ['**加粗**','行内 $x$ 公式','[链接](paper.md)'].entries()) {
+    await open('Inline'+i+'.md','甲乙');
+    editor.commands.setTextSelection(2);
+    paste(text);
+    check(editor.state.doc.childCount === 1 && editor.getMarkdown() === '甲'+text+'乙', 'paste inline Markdown '+i);
+    cmd('undo');
+    check(editor.getMarkdown() === '甲乙', 'undo inline paste '+i);
+  }
+  await open('Tilde.md','');
+  paste('~~~js\nconst x = 1\n~~~');
+  const button = sel('.code-copy-btn');
+  check(button && editor.state.doc.firstChild.attrs.language === 'js', 'tilde fence pastes as code');
+  const previous = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  try {
+    Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{writeText:async()=>{throw Error('denied')}}});
+    button.click();
+    await until(() => button.textContent.includes('手动复制'), 'never report a rejected clipboard write as copied');
+  } finally {
+    if (previous) Object.defineProperty(navigator, 'clipboard', previous);
+    else delete navigator.clipboard;
+  }
+}
 await open('Rich.md','abc');
 editor.commands.setTextSelection(2);
 transferEvent('paste',richTransfer);
@@ -164,6 +194,85 @@ editor.commands.insertContentAt(editor.state.doc.content.size-1,'!');
 cmd('save');
 await until(async () => !dirty() && (await fixture({file:'Formula.md'})).file.content === linkedMath+'!',
   'editing another paragraph saves formula links including URL and title');
+{
+  await open('MathOutline.md', '# $E=mc^2$\n\n## 求解 $a$\n\n甲\n\n## 求解 $b$\n\n乙');
+  const headings = () => [...document.querySelectorAll('#outline-list .nav-item')];
+  await until(() => headings().map(h=>h.title).join('|') === '$E=mc^2$|求解 $a$|求解 $b$', 'math stays identifiable in headings');
+  headings()[2].click();
+  check(editor.state.selection.$from.parent.lastChild.attrs.latex === 'b', 'click the correct formula heading');
+  await open('Nested.md', '- [x] 父任务\n  - [ ] 待查\n  - [x] 完成\n- [ ] 计划\n  1. 一\n     - 子项\n  2. 二');
+  const tasks = [...document.querySelectorAll('.tiptap li[data-checked] > div > p')];
+  const crossed = p => getComputedStyle(p).textDecorationLine === 'line-through';
+  check(tasks.map(crossed).join() === 'true,false,true,false' &&
+    getComputedStyle(tasks[1]).color === getComputedStyle(tasks[3]).color &&
+    getComputedStyle(tasks[0].parentElement).textDecorationLine === 'none', 'each task has its own completed style');
+  const list = [...document.querySelectorAll('.tiptap ol li')];
+  check(list.length === 3 && list.every(li=>getComputedStyle(li).display === 'list-item' && getComputedStyle(li).listStyleType !== 'none') &&
+    list[1].getBoundingClientRect().top >= list[0].querySelector('p').getBoundingClientRect().bottom, 'numbered and bulleted lists keep their own lines');
+}
+for (const [index, viaTab] of [[0,false],[1,false],[2,true]]) {
+  await open('Columns'+index+'.md','| L | C | R |\n| :--- | :---: | ---: |\n| A | B | C |\n| D | E | F |');
+  let cursor;
+  editor.state.doc.descendants((n,p)=>{ if (n.text === ['L','A','F'][index]) cursor = p + 1; });
+  editor.commands.setTextSelection(cursor);
+  const before = editor.state.doc;
+  if (viaTab) editor.view.someProp('handleKeyDown', f=>f(editor.view,new KeyboardEvent('keydown',{key:'Tab',code:'Tab',keyCode:9})));
+  else sel('[data-table-cmd=addRowAfter]').click();
+  const rows = () => editor.state.doc.firstChild;
+  const aligned = () => rows().childCount === 4 && rows().child(index+1).textContent === '' &&
+    rows().child(index+1).content.content.map(cell=>cell.attrs.align).join() === 'left,center,right';
+  check(aligned(), 'inherit column alignment after row '+index);
+  cmd('undo');
+  check(before.eq(editor.state.doc), 'undo row in one step');
+  cmd('redo');
+  check(aligned(), 'redo keeps column alignment');
+  if (!index) {
+    cmd('toggleFind');
+    check($('find-bar').getBoundingClientRect().bottom <= $('table-bar').getBoundingClientRect().top,
+      'table commands remain visible under Find');
+    const bar = $('table-bar').getBoundingClientRect();
+    check(bar.height > 0 && bar.bottom <= $('editor-scroll').getBoundingClientRect().top &&
+      bar.bottom <= sel('.tiptap th').getBoundingClientRect().top, 'table commands leave the header visible');
+    const format = $('format-bar').getBoundingClientRect();
+    check(!format.height || (format.top >= bar.bottom && format.bottom <= sel('.statusbar').getBoundingClientRect().top),
+      'table commands and status do not cover the format panel');
+    $('find-close').click();
+    check(document.activeElement !== $('find-input'), 'closing Find immediately releases undo focus');
+  }
+}
+{
+  const block = '# 第一个\n\n显示\n\n# 第二个\n\n折叠';
+  await open('Fold.md',block);
+  document.querySelectorAll('.heading-fold-btn')[1].click();
+  cmd('toggleMode');
+  edit('# 新增\n\n引言\n\n'+block);
+  cmd('toggleMode');
+  check(sel('.is-folded-hidden')?.textContent === '折叠', 'fold remains on the same heading after source insertion');
+  await open('Outline.md','[ref]: a.md\n\n[ref]: b.md\n\n'+'行\n\n'.repeat(100)+'# 最后一章');
+  cmd('toggleMode');
+  $('editor-scroll').scrollTop = 0;
+  sel('#outline-list .nav-item').click();
+  check(source.selectionStart === source.value.indexOf('# 最后一章') && $('editor-scroll').scrollTop > 0,
+    'outline locates the actual line after repeated definitions and scrolls the containing view');
+  const page = $('editor-scroll');
+  page.scrollTop = 0;
+  cmd('toggleFind');
+  $('find-input').value = '最后一章';
+  $('find-input').dispatchEvent(new InputEvent('input',{bubbles:true}));
+  await wait(320);
+  check(source.selectionStart === source.value.indexOf('最后一章') && page.scrollTop + page.clientHeight > page.scrollHeight - 130,
+    'source search still shows the last line after the Find bar resizes the page');
+  $('find-input').value = '';
+  $('find-close').click();
+  cmd('toggleMode');
+  const active = sel('.tab-item.active').getBoundingClientRect();
+  check(active.right <= $('tabs-strip').getBoundingClientRect().right + 1, 'keep newly opened tab in view');
+  await open('Count.md', '一 < 二 之间 > 三 <!-- 不计入 --> $x$');
+  const count = $('status-words').textContent;
+  cmd('toggleMode');
+  check(count === '5 字' && $('status-words').textContent === count,'count visible text consistently across modes');
+  cmd('toggleMode');
+}
 await open('Focus.md','ABC');
 editor.commands.insertContentAt(4,'X');
 cmd('toggleFind');
@@ -196,7 +305,77 @@ $('find-close').click();
 source.focus();
 cmd('undo');
 check(source.value === 'ABC', 'source retains its own undo');
+source.setSelectionRange(1,2);
+cmd('openSettings');
+source.focus();
+document.execCommand('insertText',false,'Q');
+cmd('redo');
+check(source.value==='ABC' && $('settings-overlay').contains(document.activeElement), 'settings isolate source text and redo');
+$('btn-settings-close').click();
+check(source.selectionStart===1 && source.selectionEnd===2, 'settings restore source selection');
 cmd('toggleMode');
+{
+  await open('Settings.md','abc');
+  editor.commands.insertContentAt(4,'X');
+  editor.commands.setTextSelection({from:2,to:3});
+  editor.view.focus();
+  const count = tabCount();
+  const shortcut = (key) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+    {key,metaKey:key!=='Escape',bubbles:true,cancelable:true}));
+  cmd('openSettings');
+  editor.view.focus();
+  document.execCommand('insertText',false,'Q');
+  cmd('undo');
+  cmd('toggleFind');
+  cmd('newTab');
+  shortcut('t');
+  shortcut('f');
+  await wait(70);
+  check(editor.getMarkdown()==='abcX' && $('settings-overlay').contains(document.activeElement), 'settings isolate rendered typing and undo');
+  check(tabCount()===count && !$('find-input').offsetWidth, 'settings block native and keyboard commands');
+  shortcut('Escape');
+  await until(() => document.activeElement===editor.view.dom, 'escape restores editor focus');
+  check(editor.state.selection.from===2 && editor.state.selection.to===3,'settings restore rendered selection');
+  cmd('undo');
+  check(editor.getMarkdown()==='abc','settings leave document undo intact');
+  editor.commands.setTextSelection(4);
+  document.execCommand('insertText',false,'!');
+  await until(() => editor.getMarkdown()==='abc!', 'type through native WebKit before opening a form');
+  $('btn-ssh-add').click();
+  const alias = $('ssh-in-alias');
+  alias.focus();
+  cmd('undo');
+  await wait(60);
+  check(editor.getMarkdown()==='abc!', 'empty form undo cannot reach the previous native typing group');
+  document.execCommand('insertText',false,'demo');
+  cmd('undo');
+  shortcut('z');
+  check(!alias.value && editor.getMarkdown()==='abc!', 'native and keyboard undo stop at the start of the field');
+  cmd('redo');
+  const host = $('ssh-in-host');
+  host.focus();
+  document.execCommand('insertText',false,'test.invalid');
+  shortcut('z');
+  check(!host.value && alias.value==='demo', 'undo stays in the current field');
+  alias.focus();
+  cmd('toggleFind');
+  shortcut('t');
+  check(alias.value==='demo' && document.activeElement===alias && tabCount()===count, 'SSH form keeps editing focus and redo');
+  cmd('undo');
+  $('btn-ssh-add-cancel').click();
+  $('btn-ssh-add').click();
+  cmd('redo');
+  check(!alias.value, 'reopening the form clears prior field history immediately');
+  await wait(90);
+  document.execCommand('insertText',false,'new');
+  cmd('undo');
+  check(!alias.value, 'a delayed close event cannot erase new field history');
+  cmd('redo');
+  await open('AfterDialog.md','opened after dialog');
+  check(tabCount()===count && alias.value==='new', 'defer external open without dismissing the form');
+  $('btn-ssh-add-cancel').click();
+  await until(() => editor.getMarkdown()==='opened after dialog' && tabCount()===count+1, 'replay file request after closing dialog');
+}
 const space = () => editor.view.someProp('handleTextInput', f => f(editor.view,3,3,' ',()=>editor.state.tr.insertText(' ')));
 const enter = () => editor.view.someProp('handleKeyDown', f => f(editor.view,
   new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true})));
@@ -223,6 +402,116 @@ cmd('newTab');
 editor.commands.insertContentAt(1,'$$');
 editor.commands.setTextSelection(3);
 check(space() && editor.state.doc.firstChild.type.name === 'blockMath','math shortcut still works on a standalone marker');
+const mathInput = () => sel('.math-popover-input');
+const cancelMath = () => mathInput().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+const changeFormula = (latex, type = 'inline') => {
+  sel('.ProseMirror .math-' + type).click();
+  const input = mathInput();
+  input.value = latex;
+  input.dispatchEvent(new InputEvent('input', {bubbles:true}));
+};
+await until(mathInput, 'new math block opens its input');
+cancelMath();
+check(!mathInput() && !sel('.ProseMirror .math-block'), 'Escape removes only the new empty block');
+await open('EmptyFormula.md','$$\n\n$$\n\nTail');
+await wait(40);
+check(!mathInput() && sel('.ProseMirror .math-block'), 'an existing empty formula stays in the file');
+changeFormula('unused','block');
+cancelMath();
+check(sel('.ProseMirror .math-block') && !dirty(), 'Escape preserves an existing empty block');
+{
+  const file = 'InlineBreaks.md', original = '$x$\n\n' + '段落\n\n'.repeat(60) + '尾';
+  await open(file, original);
+  changeFormula('x +\ny');
+  sel('.math-popover-btn.primary').click();
+  cmd('save');
+  cmd('toggleMode');
+  check(mathInput()?.value === 'x +\ny' && mathInput().getAttribute('aria-invalid') === 'true' &&
+    sel('.math-popover-preview').textContent.includes('公式块') && source.classList.contains('hidden') &&
+    !dirty() && (await fixture({file})).file.content === original, 'invalid multiline inline math stays editable without saving or navigating');
+  const scroll = $('editor-scroll');
+  const top = () => sel('.math-popover').getBoundingClientRect().top;
+  scroll.scrollTop = 920;
+  await until(() => scroll.scrollTop > 800 && top() === 12, 'follow the scrolled formula to the top boundary');
+  changeFormula('x+y');
+  check(top() >= 0 && sel('.math-popover-btn.primary').getBoundingClientRect().bottom < innerHeight, 'completion button stays visible');
+  scroll.scrollTop = 0;
+  await until(() => top() > 12 && mathInput().value === 'x+y', 'popover returns with the edited formula');
+  sel('.math-popover-btn.primary').click();
+  check(!mathInput() && editor.getMarkdown().startsWith('$x+y$'), 'corrected formula commits');
+  changeFormula('a\nb');
+  cancelMath();
+  check(!mathInput() && editor.getMarkdown().startsWith('$x+y$'), 'Escape still cancels a multiline edit');
+}
+const formulaFile = 'FormulaInput.md';
+const formulaDisk = async () => (await fixture({file:formulaFile})).file.content;
+await open(formulaFile, '前 $x$ 后\n\n$$\nb\n$$\n\n尾');
+changeFormula('x^{10}+1');
+cmd('flushSession');
+await wait(100);
+check(mathInput()?.value === 'x^{10}+1', 'a session snapshot leaves pending formula input alone');
+mathInput().dispatchEvent(new KeyboardEvent('keydown',{key:'s',metaKey:true,bubbles:true,cancelable:true}));
+await until(async () => !mathInput() && !dirty() && (await formulaDisk()).includes('$x^{10}+1$'), 'save commits pending inline formula');
+changeFormula('cancelled');
+cancelMath();
+check(!mathInput() && !dirty() && editor.getMarkdown().includes('$x^{10}+1$'), 'Escape cancels an existing formula edit');
+changeFormula('c','block');
+const inspection = await window.__sevenNoteClose('inspect','formula','cancel');
+check(inspection.ok && inspection.dirty.some(t=>t.title===formulaFile), 'quit includes unconfirmed block formula');
+await window.__sevenNoteClose('cancel','formula','cancel');
+check(editor.getMarkdown().includes('$$\nc\n$$') && (await formulaDisk()).includes('$$\nb\n$$'), 'cancel quit keeps the edited block in memory');
+changeFormula('y');
+cmd('toggleMode');
+check(source.value.includes('$y$') && !mathInput(), 'source mode receives the inline change');
+cmd('toggleMode');
+changeFormula('z');
+const tabIndex = document.querySelectorAll('.tab-item').length - 1;
+cmd('newTab');
+check(!mathInput() && editor.getMarkdown()==='', 'new tab does not inherit a pending formula');
+select(tabIndex);
+check(editor.getMarkdown().includes('$z$'), 'tab switch preserves the edited formula');
+cmd('save');
+await until(async () => !dirty() && (await formulaDisk()).includes('$z$'), 'saved switched formula');
+changeFormula('w');
+let closeNames;
+handler.postMessage = msg => {
+  if (msg.action !== 'confirmCloseUnsaved') return forward(msg);
+  closeNames = msg.payload.dirty.map(t=>t.title);
+  receive(msg.id,'save');
+};
+cmd('closeTab');
+await until(async () => closeNames?.includes(formulaFile) && !sel('.tab-item.active').title.includes(formulaFile) &&
+  (await formulaDisk()).includes('$w$'), 'close tab asks before saving the edited formula');
+handler.postMessage = forward;
+$('toggle-auto-reload').click();
+await open('LateReloadFormula.md','A $x$');
+await wait(150);
+await fixture({hold:'readFile',file:'LateReloadFormula.md',text:'B $x$'});
+await until(async ()=>(await fixture()).held, 'start automatic reload before opening formula');
+changeFormula('late');
+sel('.math-popover-btn.primary').click();
+await fixture({release:true});
+await until(()=>prompt() && conflict() && editor.getMarkdown()==='A $late$', 'a late automatic reload preserves the formula and prompts');
+await closeDialog('ssh-change-keep');
+await open('ReloadFormula.md','A $x$');
+await wait(150);
+changeFormula('y');
+await fixture({file:'ReloadFormula.md',text:'B $x$'});
+await until(()=>sel('.active .tab-change'), 'record an external change during formula input');
+check(!prompt() && mathInput()?.value==='y', 'automatic reload waits for the pending formula');
+sel('.math-popover-btn.primary').click();
+await until(()=>prompt() && conflict() && editor.getMarkdown()==='A $y$', 'committed formula turns the external edit into a conflict');
+await closeDialog('ssh-change-keep');
+$('toggle-auto-reload').click();
+changeFormula('held');
+const dispatchMath = editor.view.dispatch;
+try {
+  editor.view.dispatch = () => {};
+  cmd('save');
+  cmd('newTab');
+  check(mathInput()?.value==='held' && editor.getMarkdown()==='A $y$', 'blocked formula commit preserves the input and blocks navigation');
+} finally { editor.view.dispatch = dispatchMath; }
+cancelMath();
 for (const action of ['exportDocx', 'exportPdf']) {
   const details = 'missing-01.png\n<lost>.tiff';
   handler.postMessage = msg => {
@@ -236,4 +525,81 @@ for (const action of ['exportDocx', 'exportPdf']) {
   await until(() => !$('export-error'), 'dismiss export error');
   handler.postMessage = forward;
 }
-return checks + ' updater, editor and export interaction checks passed';
+cmd('flushSession');
+const restored = await fixture({},'loadSession');
+check(restored.tabs?.length && !('windowId' in restored) && !('windowCount' in restored),
+  'load session keeps documents without native window bookkeeping');
+
+const sessions = [];
+let setDefault = true;
+const mockSession = message => {
+  const {id, action} = message;
+  if (action === 'saveSession') sessions.push(message);
+  else if (action === 'confirmCloseUnsaved') receive(id, 'discard');
+  else if (action === 'chooseNotesDir') receive(id, {path:'/fixture'});
+  else if (action === 'setDefaultMarkdownApp') {
+    receive(id, {ok:setDefault, error:setDefault ? undefined : 'fixture error', isDefaultMarkdownApp:setDefault,
+      notesDir:'', pdfDir:'', docxDir:'', defaultAppName:'fixture', appVersion:'1.1.3'});
+  } else forward(message);
+};
+handler.postMessage = mockSession;
+check(window.webkit.messageHandlers.sevenNote.postMessage === mockSession, 'mock native settings before testing feedback');
+cmd('syncPreferences',{language:'en',backup:{auto:false}});
+$('btn-set-default-app').click();
+await until(() => $('toast-text').textContent.includes('default Markdown editor'), 'localized default editor success');
+setDefault = false;
+$('btn-set-default-app').click();
+await until(() => $('toast-text').textContent === 'Failed: fixture error', 'localized default editor failure');
+$('btn-change-notes-dir').click();
+await until(() => $('toast-text').textContent === 'Updated default notes folder', 'localized notes folder feedback');
+
+cmd('newTab');
+check(sel('.tab-item.active .tab-title').textContent === 'Untitled Draft' &&
+  sel('.nav-item.active .draft-badge').textContent === 'Draft', 'new draft uses the selected language');
+cmd('syncPreferences',{language:'zh'});
+cmd('toggleMode');
+const status = () => $('status-path').textContent;
+edit('first recovery');
+cmd('flushSession');
+check(sessions.length === 1 && status().includes('尚未暂存'), 'no success before recovery commit');
+edit('newer edit');
+receive(sessions[0].id, true);
+await wait(60);
+check(status().includes('尚未暂存'), 'late acknowledgement cannot cover more recent edits');
+cmd('flushSession');
+edit('latest recovery');
+cmd('flushSession');
+receive(sessions[2].id, false);
+receive(sessions[1].id, true);
+await until(() => status().includes('暂存失败') && $('toast-text').textContent.includes('暂存失败'),
+  'failed session remains visible after stale success');
+cmd('syncPreferences',{language:'en'});
+check(status().includes('failed'), 'draft warning follows language changes');
+cmd('syncPreferences',{language:'zh'});
+await wait(3500);
+await until(() => sessions.length === 4 && sessions[3].payload.tabs.at(-1).content === 'latest recovery',
+  'automatic retry without further edits');
+edit('focus loss');
+cmd('flushSession');
+check(sessions.length === 5 && sessions[4].payload.tabs.at(-1).content === 'focus loss', 'loss of focus immediately submits latest text');
+receive(sessions[4].id, true);
+receive(sessions[3].id, null, 'late failure');
+await until(() => status().includes('已自动暂存') && dirty(), 'stale failure does not undo recovery or clear unsaved work');
+for (let i=0; i<10 && sessions.length===5; ++i) {
+  edit('continuous typing ' + i);
+  await wait(110);
+}
+check(sessions.length === 6 && sessions[5].payload.tabs.at(-1).content === source.value, 'continuous edits cannot starve recovery saves');
+receive(sessions[5].id, true);
+await until(() => status().includes('已自动暂存'), 'periodic commit acknowledged');
+const lastDraft = source.value;
+cmd('closeTab');
+await until(() => document.body.inert && sessions.length === 7, 'await explicit close commit');
+receive(sessions[6].id, false);
+await until(() => !document.body.inert && source.value === lastDraft && dirty() && status().includes('暂存失败'),
+  'failed closing session keeps the draft');
+cmd('flushSession');
+receive(sessions[7].id, true);
+await until(() => status().includes('已自动暂存') && dirty(), 'retry after aborted close keeps draft dirty');
+handler.postMessage = forward;
+return checks + ' updater, editor, session and export interaction checks passed';

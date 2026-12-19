@@ -1,5 +1,7 @@
 import { markImport } from './imageReferences';
-import { Editor, Extension, InputRule, type JSONContent, Mark, type MarkdownRendererHelpers } from '@tiptap/core';
+import { documentTokens, preserveLineEndings } from './blankParagraphs';
+import { translate } from './i18n';
+import { Editor, Extension, InputRule, type JSONContent, Mark, type MarkdownRendererHelpers, type MarkdownToken } from '@tiptap/core';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import Heading from '@tiptap/extension-heading';
 import Image from '@tiptap/extension-image';
@@ -7,11 +9,13 @@ import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
+import Underline from '@tiptap/extension-underline';
 import { Placeholder } from '@tiptap/extensions';
 import { Markdown } from '@tiptap/markdown';
-import type { Slice } from '@tiptap/pm/model';
+import { Fragment, type Node as DocNode, Slice } from '@tiptap/pm/model';
 import { closeHistory } from '@tiptap/pm/history';
 import { EditorState, Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state';
+import { addRow, isInTable, selectedRect, TableMap } from '@tiptap/pm/tables';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import { common, createLowlight } from 'lowlight';
@@ -24,19 +28,41 @@ function inlineAtom(node: JSONContent) {
   return node.type === 'image' || node.type === 'inlineMath';
 }
 
+// End Markdown emphasis before a change of HTML wrapper, keeping a shared link open.
+function inlineRuns(nodes: JSONContent[]) {
+  if (nodes.length < 2) return nodes;
+  const htmlMarks = (marks: NonNullable<JSONContent['marks']>) =>
+    marks.filter(m => /^(underline|textColor|textHighlight|sup|sub)$/.test(m.type));
+  const runs: JSONContent[] = [];
+  for (const node of nodes) {
+    const left = runs.at(-1)?.marks;
+    const right = node.marks;
+    if (left && right && left.some(m => /^(bold|italic|strike)$/.test(m.type) && right.some(r => r.type === m.type))
+        && JSON.stringify(htmlMarks(left)) !== JSON.stringify(htmlMarks(right))) {
+      runs.push({ type: 'text', text: '', marks: left.filter(m => m.type === 'link') });
+    }
+    runs.push(node);
+  }
+  return runs;
+}
+
 // Keep linked formulas and images in the same span as the surrounding link text.
 // Escape only literal dollars, leaving math, code and URLs intact.
 function renderInline(node: JSONContent, helpers: MarkdownRendererHelpers): string {
-  const children = node.content ?? [];
+  const children = inlineRuns(node.content ?? []);
   const linked = (n: JSONContent) => inlineAtom(n) && n.marks?.some(mark => mark.type === 'link');
-  if (!children.some(n => n.text?.includes('$') || linked(n))) return helpers.renderChildren(children);
+  // A dollar immediately before a digit is a currency boundary for the math parser.
+  const useParens = (n: JSONContent, i: number) => n.type === 'inlineMath' && /^\d/.test(children[i + 1]?.text ?? '');
+  if (!children.some((n, i) => n.text?.includes('$') || linked(n) || useParens(n, i))) return helpers.renderChildren(children);
   let marker = '\uE000';
   const raw = JSON.stringify(children);
   while (raw.includes(marker)) marker += '\uE001';
   const values = ['\\$'];
-  const escaped = children.map(n => {
-    if (linked(n)) {
-      const index = values.push(helpers.renderChildren([{ ...n, marks: [] }])) - 1;
+  const escaped = children.map((n, i) => {
+    const parens = useParens(n, i);
+    if (parens || linked(n)) {
+      const value = parens ? '\\(' + n.attrs?.latex + '\\)' : helpers.renderChildren([{ ...n, marks: [] }]);
+      const index = values.push(value) - 1;
       return { type: 'text', marks: n.marks, text: marker + index + marker };
     }
     return n.text?.includes('$') && !n.marks?.some(m => m.type === 'code')
@@ -65,6 +91,8 @@ const PlainParagraph = Paragraph.extend({
   },
   renderMarkdown(node, helpers) {
     return renderInline(node, helpers)
+      // A backslash-escaped opening bracket at the start of a line starts display math.
+      .replace(/^( {0,3})\\\[/gm, '$1&#91;')
       .replace(/^( {0,3})(#{1,6}(?=\s|$)|[-+](?=\s|$)|(?:-+|=+)[ \t]*$)/gm, '$1\\$2')
       .replace(/^( {0,3}\d{1,9})([.)])(?=\s|$)/gm, '$1\\$2');
   },
@@ -116,7 +144,9 @@ const GeminiCodeBlock = CodeBlockLowlight.extend({
 
       const select = document.createElement('select');
       select.className = 'code-lang-select';
-      select.title = '代码语言';
+      const t = (key: string) => translate(document.documentElement.lang === 'en' ? 'en' : 'zh', key);
+      select.dataset.i18nTitle = 'code.language';
+      select.title = t('code.language');
 
       const currentLang = (node.attrs.language as string) || 'plaintext';
       dom.dataset.lang = currentLang;
@@ -148,20 +178,22 @@ const GeminiCodeBlock = CodeBlockLowlight.extend({
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'code-copy-btn';
-      copyBtn.innerHTML = `${COPY_ICON}<span>复制</span>`;
+      copyBtn.innerHTML = `${COPY_ICON}<span data-i18n="code.copy">${t('code.copy')}</span>`;
 
       let currentText = node.textContent;
-      copyBtn.addEventListener('click', (e) => {
+      let reset: number | undefined;
+      copyBtn.addEventListener('click', async (e) => {
         e.preventDefault();
         e.stopPropagation();
-        navigator.clipboard?.writeText(currentText).catch(() => {});
-        const label = copyBtn.querySelector('span');
-        if (label) {
-          label.textContent = '已复制';
-          window.setTimeout(() => {
-            label.textContent = '复制';
-          }, 1200);
+        const label = copyBtn.querySelector('span')!;
+        window.clearTimeout(reset);
+        try {
+          await navigator.clipboard.writeText(currentText);
+          label.textContent = t('code.copied');
+        } catch {
+          label.textContent = t('code.failed');
         }
+        reset = window.setTimeout(() => { label.textContent = t('code.copy'); }, 1800);
       });
 
       header.append(select, copyBtn);
@@ -209,21 +241,34 @@ interface SearchState {
 
 const searchPluginKey = new PluginKey<SearchState>('sevenNoteSearch');
 
-function findMatchesInDoc(doc: Editor['state']['doc'], query: string): Array<{ from: number; to: number }> {
-  if (!query) return [];
-  const lowerQuery = query.toLowerCase();
-  const matches: Array<{ from: number; to: number }> = [];
-
-  doc.descendants((node, pos) => {
-    if (!node.isText || !node.text) return;
-    const text = node.text.toLowerCase();
-    let idx = text.indexOf(lowerQuery);
-    while (idx !== -1) {
-      matches.push({ from: pos + idx, to: pos + idx + query.length });
-      idx = text.indexOf(lowerQuery, idx + Math.max(1, query.length));
+export function findText(content: string | DocNode, query: string, index = 0): SearchState {
+  const matches: SearchState['matches'] = [];
+  if (!query) return { query, matches, activeIndex: 0 };
+  // Match on the original text. Case conversion can change UTF-16 offsets.
+  const pattern = new RegExp(query.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'), 'giu');
+  const scan = (text: string, start: number) => {
+    for (const match of text.matchAll(pattern)) {
+      const from = start + match.index!;
+      matches.push({ from, to: from + match[0].length });
     }
-  });
-  return matches;
+  };
+  if (typeof content === 'string') scan(content, 0);
+  else {
+    // Formatting can split one phrase. Blocks and inline atoms leave a gap.
+    let text = '', start = 0;
+    content.descendants((node, pos) => {
+      if (!node.isText || !node.text) return;
+      if (start + text.length !== pos) {
+        if (text) scan(text, start);
+        start = pos;
+        text = '';
+      }
+      text += node.text;
+    });
+    if (text) scan(text, start);
+  }
+  const n = matches.length;
+  return { query, matches, activeIndex: n ? ((index % n) + n) % n : 0 };
 }
 
 const SearchHighlight = Extension.create({
@@ -233,20 +278,12 @@ const SearchHighlight = Extension.create({
       new Plugin<SearchState>({
         key: searchPluginKey,
         state: {
-          init: () => ({ query: '', activeIndex: 0, matches: [] }),
+          init: () => findText('', ''),
           apply(tr, prev, _oldState, newState) {
             const meta = tr.getMeta(searchPluginKey) as { query: string; activeIndex: number } | undefined;
-            if (meta) {
-              const matches = findMatchesInDoc(newState.doc, meta.query);
-              const activeIndex = matches.length ? ((meta.activeIndex % matches.length) + matches.length) % matches.length : 0;
-              return { query: meta.query, activeIndex, matches };
-            }
-            if (tr.docChanged && prev.query) {
-              const matches = findMatchesInDoc(newState.doc, prev.query);
-              const activeIndex = matches.length ? Math.min(prev.activeIndex, matches.length - 1) : 0;
-              return { query: prev.query, activeIndex, matches };
-            }
-            return prev;
+            if (!meta && !(tr.docChanged && prev.query)) return prev;
+            const { query, activeIndex } = meta ?? prev;
+            return findText(newState.doc, query, activeIndex);
           },
         },
         props: {
@@ -317,16 +354,19 @@ function findFoldRangeEnd(blocks: TopBlockInfo[], headingIdx: number): number {
   return end;
 }
 
-function unfoldAncestorsOfPos(doc: Editor['state']['doc'], folded: Set<number>, targetPos: number): Set<number> {
+function intersectsFold(blocks: TopBlockInfo[], index: number, from: number, to: number): boolean {
+  const start = blocks[index].end;
+  return (from === to ? from >= start : to > start) && from < findFoldRangeEnd(blocks, index);
+}
+
+function unfoldRange(blocks: TopBlockInfo[], folded: Set<number>, from: number, to = from): Set<number> {
   if (folded.size === 0) return folded;
-  const blocks = inspectTopLevelBlocks(doc);
   let changed = false;
   const next = new Set(folded);
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (!b.foldable || !next.has(b.pos)) continue;
-    const rangeEnd = findFoldRangeEnd(blocks, i);
-    if (targetPos >= b.end && targetPos < rangeEnd) {
+    if (intersectsFold(blocks, i, from, to)) {
       next.delete(b.pos);
       changed = true;
     }
@@ -384,7 +424,7 @@ const HeadingFold = Extension.create({
             }
 
             if (meta?.type === 'unfoldPos') {
-              return unfoldAncestorsOfPos(newState.doc, next, meta.pos);
+              return unfoldRange(blocks, next, meta.pos);
             }
 
             if (meta?.type === 'setIndices') {
@@ -397,13 +437,10 @@ const HeadingFold = Extension.create({
               return restored;
             }
 
-            // Auto-unfold if the cursor or selection lands inside a folded block (e.g. pressing Enter or arrow keys)
+            // A selection can span a hidden section with both endpoints visible.
             if (next.size > 0 && (tr.selectionSet || tr.docChanged)) {
-              let unfolded = unfoldAncestorsOfPos(newState.doc, next, newState.selection.from);
-              if (newState.selection.to !== newState.selection.from) {
-                unfolded = unfoldAncestorsOfPos(newState.doc, unfolded, newState.selection.to);
-              }
-              next = unfolded;
+              const { from, to } = newState.selection;
+              return unfoldRange(blocks, next, from, to);
             }
 
             return next;
@@ -464,38 +501,22 @@ const HeadingFold = Extension.create({
                       e.stopPropagation();
                       const headingEl = btn.parentElement;
                       if (!headingEl) return;
-                      if (e.altKey) {
-                        const tr = view.state.tr.setMeta(headingFoldPluginKey, {
-                          type: 'toggleAll',
-                          fold: !isFolded,
-                        } satisfies HeadingFoldMeta);
-                        view.dispatch(tr);
-                        return;
-                      }
                       const rawPos = view.posAtDOM(headingEl, 0);
                       const $p = view.state.doc.resolve(rawPos);
                       const livePos = $p.depth > 0 ? $p.before(1) : blk.pos;
-                      let tr = view.state.tr;
-
-                      // If folding a section that currently contains the cursor, move cursor onto the heading first
+                      const tr = view.state.tr;
                       if (!isFolded) {
                         const curBlocks = inspectTopLevelBlocks(view.state.doc);
-                        const hIdx = curBlocks.findIndex((b) => b.pos === livePos);
-                        if (hIdx !== -1) {
-                          const rangeEnd = findFoldRangeEnd(curBlocks, hIdx);
-                          const sel = view.state.selection;
-                          if (sel.from >= curBlocks[hIdx].end && sel.from < rangeEnd) {
-                            const safePos = Math.max(livePos + 1, curBlocks[hIdx].end - 1);
-                            tr = tr.setSelection(TextSelection.near(view.state.doc.resolve(safePos)));
-                          }
-                        }
+                        const { from, to } = view.state.selection;
+                        // On collapse-all the outermost matching heading stays visible.
+                        const heading = curBlocks.find((b, i) => b.foldable && (e.altKey || b.pos === livePos) &&
+                          intersectsFold(curBlocks, i, from, to));
+                        if (heading) tr.setSelection(TextSelection.create(tr.doc, heading.end - 1));
                       }
-
-                      tr = tr.setMeta(headingFoldPluginKey, {
-                        type: 'toggle',
-                        pos: livePos,
-                      } satisfies HeadingFoldMeta);
-                      view.dispatch(tr);
+                      const meta: HeadingFoldMeta = e.altKey
+                        ? { type: 'toggleAll', fold: !isFolded }
+                        : { type: 'toggle', pos: livePos };
+                      view.dispatch(tr.setMeta(headingFoldPluginKey, meta));
                     });
                     return btn;
                   },
@@ -575,6 +596,7 @@ const MarkdownLink = Link.extend({
 
 function resolveDisplayImageSrc(rawSrc: string, baseDir: string | null, remoteHostId: string | null): string {
   if (!rawSrc) return '';
+  if (rawSrc.startsWith('//')) return 'https:' + rawSrc;
   if (/^(https?:|data:|blob:)/i.test(rawSrc)) return rawSrc;
   if (/^(localimg|remoteimg|file):/i.test(rawSrc)) {
     try {
@@ -589,6 +611,9 @@ function resolveDisplayImageSrc(rawSrc: string, baseDir: string | null, remoteHo
       rawSrc = url.pathname;
     } catch { return 'about:blank'; }
   }
+  // Split before decoding so %3F and %23 remain part of the filename.
+  rawSrc = rawSrc.split(/[?#]/, 1)[0];
+  if (!rawSrc) return 'about:blank';
   const decoded = (() => {
     try {
       return decodeURIComponent(rawSrc);
@@ -629,19 +654,41 @@ function setImageSource(img: HTMLImageElement, raw: string): void {
 type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 const RESIZE_DIRS: ResizeDir[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 
+function imageWidth(value: unknown): number | string | null {
+  const match = /^(\d*\.?\d+)(px|%|r?em)?$/i.exec(String(value ?? '').trim());
+  if (!match) return null;
+  const width = Number(match[1]);
+  if (!Number.isFinite(width) || width <= 0) return null;
+  const unit = match[2]?.toLowerCase();
+  return unit && unit !== 'px' ? width + unit : width;
+}
+
+function resizeImageTag(tag: string, width: number | string | null) {
+  const css = typeof width === 'number' ? width + 'px' : width;
+  // Consume whole quoted attributes so a width example inside alt or title is untouched.
+  return tag.replace(/\s+([\w:-]+)\s*=\s*(["'])([\s\S]*?)\2/g, (attr, name, _quote, value: string) => {
+    if (name.toLowerCase() === 'width') return width ? ' width="' + width + '"' : '';
+    if (name.toLowerCase() !== 'style') return attr;
+    const style = value.replace(/(^|;)(\s*width\s*:\s*)\d*\.?\d+(?:px|%|r?em)?(?=\s*(?:;|$))/gi,
+      (_, start, property) => css ? start + property + css : start);
+    if (style === value) return attr;
+    return /[^;\s]/.test(style) ? attr.replace(value, () => style) : '';
+  });
+}
+
 /** Gemini-style 8-direction resizable image node with lossless Markdown/HTML width persistence */
-const GeminiImage = Image.extend({
+const GeminiImage = (owner: MarkdownEditor) => Image.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
       width: {
         default: null,
-        parseHTML: (el) => {
-          const raw = el.getAttribute('width') || el.style.width;
-          const num = raw ? parseInt(raw, 10) : NaN;
-          return Number.isFinite(num) && num > 0 ? num : null;
+        parseHTML: (el) => imageWidth(el.style.width || el.getAttribute('width')),
+        renderHTML: (attrs) => {
+          const width = imageWidth(attrs.width);
+          if (typeof width === 'string' && width.endsWith('em')) return { style: 'width: ' + width };
+          return width ? { width: String(width) } : {};
         },
-        renderHTML: (attrs) => (attrs.width ? { width: String(attrs.width) } : {}),
       },
       height: {
         default: null,
@@ -654,14 +701,15 @@ const GeminiImage = Image.extend({
     const src = String(node.attrs?.src ?? '');
     const alt = String(node.attrs?.alt ?? '');
     const title = String(node.attrs?.title ?? '');
-    const width = Number(node.attrs?.width);
+    const width = imageWidth(node.attrs?.width);
 
     let image: string;
-    const sized = Number.isFinite(width) && width > 0;
-    if (sized || /\\(?:[\[\]]|$)/.test(alt)) {
+    // An HTML image without alt is different from Markdown's explicit empty alt.
+    if (width || node.attrs?.alt === null || /\\(?:[\[\]]|$)/.test(alt)) {
       const altPart = alt ? ` alt="${escapeAttr(alt)}"` : '';
       const titlePart = title ? ` title="${escapeAttr(title)}"` : '';
-      const size = sized ? ` width="${Math.round(width)}"` : '';
+      const size = typeof width === 'string' && width.endsWith('em')
+        ? ' style="width: ' + width + '"' : width ? ' width="' + width + '"' : '';
       image = `<img src="${escapeAttr(src)}"${altPart}${titlePart}${size} />`;
     } else {
       image = '!' + markdownLink(alt.replace(/[\[\]]/g, '\\$&'), src, title);
@@ -684,6 +732,15 @@ const GeminiImage = Image.extend({
       const badge = document.createElement('span');
       badge.className = 'image-size-badge';
 
+      const applyWidth = (value: unknown) => {
+        const width = imageWidth(value);
+        // Percentage widths resolve against the paragraph, outside both shrink-to-fit spans.
+        const percent = typeof width === 'string' && width.endsWith('%');
+        dom.style.width = percent ? width : '';
+        frame.style.width = percent ? '100%' : '';
+        img.style.width = percent ? '100%' : typeof width === 'number' ? width + 'px' : width ?? '';
+      };
+
       const applyAttrs = (n: typeof node) => {
         setImageSource(img, String(n.attrs.src ?? ''));
         if (n.attrs.alt) img.alt = String(n.attrs.alt);
@@ -691,8 +748,7 @@ const GeminiImage = Image.extend({
         if (n.attrs.title) img.title = String(n.attrs.title);
         else img.removeAttribute('title');
 
-        const w = Number(n.attrs.width);
-        img.style.width = Number.isFinite(w) && w > 0 ? `${Math.round(w)}px` : '';
+        applyWidth(n.attrs.width);
       };
 
       applyAttrs(node);
@@ -701,13 +757,19 @@ const GeminiImage = Image.extend({
         if (typeof getPos !== 'function') return;
         const pos = getPos();
         if (typeof pos !== 'number') return;
+        const current = editor.state.doc.nodeAt(pos);
+        if (current?.type !== node.type || current.attrs.width === width) return;
         editor.chain().setNodeSelection(pos).updateAttributes(this.name, { width }).run();
       };
 
       const startDrag = (dir: ResizeDir, event: MouseEvent) => {
+        if (event.button !== 0) return;
         event.preventDefault();
         event.stopPropagation();
+        owner.cancelImageResize?.();
 
+        const { doc } = editor.state;
+        const originalWidth = dom.style.width || img.style.width;
         const rect = img.getBoundingClientRect();
         const startX = event.clientX;
         const startY = event.clientY;
@@ -745,26 +807,36 @@ const GeminiImage = Image.extend({
             nextWidth = Math.abs(dx / startWidth) >= Math.abs(dy / startHeight) ? byX : byY;
           }
 
-          currentWidth = Math.round(Math.min(containerWidth, Math.max(80, nextWidth)));
-          img.style.width = `${currentWidth}px`;
+          currentWidth = Math.round(nextWidth);
+          if (currentWidth !== Math.round(startWidth)) {
+            currentWidth = Math.min(containerWidth, Math.max(80, currentWidth));
+          }
+          applyWidth(currentWidth);
           updateBadge(currentWidth);
         };
 
-        const onUp = () => {
+        const cancel = () => {
+          owner.cancelImageResize = undefined;
           window.removeEventListener('mousemove', onMove);
           window.removeEventListener('mouseup', onUp);
+          window.removeEventListener('blur', cancel);
           frame.classList.remove('is-resizing');
-          commitWidth(currentWidth);
+          applyWidth(originalWidth);
+        };
+        const onUp = () => {
+          cancel();
+          if (editor.state.doc === doc && currentWidth !== Math.round(startWidth)) commitWidth(currentWidth);
         };
 
+        owner.cancelImageResize = cancel;
         window.addEventListener('mousemove', onMove);
         window.addEventListener('mouseup', onUp);
+        window.addEventListener('blur', cancel);
       };
 
       const resetWidth = (event: MouseEvent) => {
         event.preventDefault();
         event.stopPropagation();
-        img.style.width = '';
         commitWidth(null);
       };
 
@@ -785,8 +857,12 @@ const GeminiImage = Image.extend({
         dom,
         update(updatedNode) {
           if (updatedNode.type !== node.type) return false;
+          if (frame.classList.contains('is-resizing')) owner.cancelImageResize?.();
           applyAttrs(updatedNode);
           return true;
+        },
+        destroy() {
+          if (frame.classList.contains('is-resizing')) owner.cancelImageResize?.();
         },
         selectNode() {
           frame.classList.add('is-selected');
@@ -828,6 +904,54 @@ function findBalancedHtmlClose(src: string, openLen: number, tagName: string): n
   }
   return -1;
 }
+
+function scriptMark(tag: 'sub' | 'sup') {
+  const open = '<' + tag + '>', close = '</' + tag + '>';
+  return Mark.create({
+    name: tag,
+    parseHTML: () => [{ tag }],
+    renderHTML: () => [tag, 0],
+    parseMarkdown: (token, helpers) => helpers.applyMark(tag, helpers.parseInline(token.tokens || [])),
+    renderMarkdown: (node, helpers) => open + helpers.renderChildren(node) + close,
+    markdownTokenizer: {
+      name: tag,
+      level: 'inline',
+      start: src => src.toLowerCase().indexOf(open),
+      tokenize(src, _tokens, lexer) {
+        if (src.slice(0, open.length).toLowerCase() !== open) return;
+        const end = findBalancedHtmlClose(src, open.length, tag);
+        if (end <= open.length) return;
+        const text = src.slice(open.length, end);
+        return { type: tag, raw: src.slice(0, end + close.length), text, tokens: lexer.inlineTokens(text) };
+      },
+    },
+  });
+}
+
+// Older files wrapped HTML in emphasis. Adjacent letters can prevent * after '>' from closing.
+const LegacyEmphasis = Extension.create({
+  name: 'legacyEmphasis',
+  markdownTokenizer: {
+    name: 'legacyEmphasis',
+    level: 'inline',
+    start: src => src.search(/\*|~~/),
+    tokenize(src, _tokens, lexer) {
+      const open = /^(\*\*?|~~)(?!\s)([^*~<\\\x60\n]*)<(u|span|mark)\b[^>]*>/i.exec(src);
+      if (!open) return;
+      const [, delimiter, prefix, name] = open;
+      const tag = name.toLowerCase();
+      const close = findBalancedHtmlClose(src, open[0].length, tag);
+      if (close <= open[0].length) return;
+      const after = close + tag.length + 3;
+      const tail = /^([^*~<\\\x60\n]*)(\*\*?|~~)(?![*~])/.exec(src.slice(after));
+      if (!tail || tail[2] !== delimiter || (prefix && tail[1]) || /\s$/.test(tail[1])) return;
+      const type = delimiter === '**' ? 'strong' : delimiter === '*' ? 'em' : 'del';
+      const raw = src.slice(0, after + tail[0].length);
+      const text = raw.slice(delimiter.length, -delimiter.length);
+      return { type, raw, text, tokens: lexer.inlineTokens(text) };
+    },
+  },
+});
 
 /** Inline text color mark with lossless <span style="color: ..."> Markdown round-trip */
 const TextColor = Mark.create({
@@ -984,36 +1108,143 @@ const GeminiTaskItem = TaskItem.extend({
   },
 });
 
+// The toolbar and Tab at the last cell both use this command.
+const MarkdownTable = Table.extend({
+  addCommands() {
+    return {
+      ...this.parent?.(),
+      addRowAfter: () => ({ state, dispatch, tr }) => {
+        if (!isInTable(state)) return false;
+        if (!dispatch) return true;
+        const rect = selectedRect(state);
+        const { bottom, tableStart } = rect;
+        addRow(tr, rect, bottom);
+        const table = tr.doc.nodeAt(tableStart - 1)!;
+        const map = TableMap.get(table);
+        const row = { left: 0, right: map.width, top: bottom, bottom: bottom + 1 };
+        for (const pos of map.cellsInRect(row)) {
+          const align = table.nodeAt(map.map[map.colCount(pos)])?.attrs.align;
+          if (align) tr.setNodeAttribute(tableStart + pos, 'align', align);
+        }
+        return true;
+      },
+    };
+  },
+});
+
+// GFM discards cells beyond the header width before the editor sees them.
+function truncatedTable(tokens: MarkdownToken[]): boolean {
+  return tokens.some(token => {
+    if (token.type === 'table') {
+      const lines = token.raw!.split('\n');
+      return token.rows.some((row: {text: string}[], i: number) => {
+        // Pipes inside code spans and escaped pipes survive in the parsed cell text.
+        const raw = lines[i + 2].trim().replace(/^\||\|$/g, '');
+        return raw.split('|').length > row.reduce((n, cell) => n + cell.text.split('|').length, 0);
+      });
+    }
+    return (token.items && truncatedTable(token.items)) || (token.nestedTokens && truncatedTable(token.nestedTokens)) ||
+      (token.tokens && truncatedTable(token.tokens));
+  });
+}
+
+function sourceRisk(text: string) {
+  if (text.includes('|')) {
+    try { if (truncatedTable(documentTokens(text))) return 'table'; }
+    catch { return 'markup'; }
+  }
+  if (/^(?:\uFEFF)?(?:---|\+\+\+)[ \t]*\r?\n|<[a-z!/?]|\]\s*:|\[\^|(?:^|\n)[ \t>]*\[/i.test(text)) return 'markup';
+}
+
 function looksLikeMarkdown(text: string): boolean {
   if (text.length < 2) return false;
-  return /(^#{1,6}\s|^>\s|^[-*+]\s|^\d+\.\s|^```|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|^\|.+\||\$[^\s$][^$\n]*\$|\$\$|\\\(.*\\\)|\\\[[\s\S]*\\\])/m.test(text);
+  return /(^#{1,6}\s|^>\s|^[-*+]\s|^\d+\.\s|^```|^~~~|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|^\|.+\||\$[^\s$][^$\n]*\$|\$\$|\\\(.*\\\)|\\\[[\s\S]*\\\])/m.test(text);
 }
 
 export interface MarkdownEditorOptions {
   element: HTMLElement;
+  unsafeEdit: () => void;
+  pasteSource: (source: string, caret: number) => void;
   onUpdate: () => void;
   onSelectionUpdate: () => void;
   onOpenLink: (url: string) => void;
   activeTab: () => NoteTab | undefined;
   importsFinished: (tab: NoteTab) => void;
-  importFailed: (reason?: 'code') => void;
+  importFailed: (reason?: 'code' | 'mixed') => void;
   imported: (tab: NoteTab, markdown: string) => void;
 }
 
+// Apply only the visible edit. A Markdown parser may omit comments, definitions
+// and HTML or reinterpret front matter. Never replace those gaps with its output.
+function patchSource(source: string, before: string, after: string, matches: (text: string) => boolean) {
+  if (before === after) return matches(source) ? source : undefined;
+  let start = 0, end = before.length, next = after.length;
+  while (start < end && before[start] === after[start]) ++start;
+  while (end > start && next > start && before[end - 1] === after[next - 1]) { --end; --next; }
+  const removed = before.slice(start, end);
+  const cr: number[] = [];
+  const text = source.replace(/\r\n/g, (_, i) => { cr.push(i - cr.length); return '\n'; });
+  const inserted = after.slice(start, next).replace(/\n/g, cr.length ? '\r\n' : '\n');
+  const offset = (at: number) => at + cr.filter(i => i < at).length;
+  const positions = new Set<number>();
+  const validate = (at: number) => {
+    const candidate = source.slice(0, offset(at)) + inserted + source.slice(offset(at + removed.length));
+    return matches(candidate) ? candidate : undefined;
+  };
+  if (text.startsWith(before.slice(0, end))) positions.add(start);
+  if (text.endsWith(before.slice(start))) positions.add(text.length - before.length + start);
+  for (const at of positions) {
+    const candidate = validate(at);
+    if (candidate !== undefined) return candidate;
+  }
+  // Tiptap adds a writable empty paragraph after a final non-paragraph block.
+  if (start === before.length && before.endsWith('\n\n')) {
+    const newline = cr.length ? '\r\n' : '\n';
+    const appended = source + newline.repeat(source.endsWith('\n') ? 1 : 2) + inserted;
+    if (matches(appended)) return appended;
+  }
+  // Old *<u>text</u>* and new <u>*text*</u> have different neighbors on both sides.
+  for (const size of [64, 16, 1, 0]) {
+    if (!size && (!removed || !/[*~]/.test(before[start - 1]) || !/[*~]/.test(before[end]))) break;
+    const left = before.slice(Math.max(0, start - size), start);
+    const right = before.slice(end, end + size);
+    for (const [anchor, shift] of [[left + removed + right, left.length],
+      [left + removed, left.length], [removed + right, 0]] as const) {
+      if (!anchor) continue;
+      const first = text.indexOf(anchor);
+      if (first < 0) continue;
+      const last = text.lastIndexOf(anchor);
+      let found = first;
+      // Match the occurrence being edited, including the middle of repeated paragraphs.
+      for (let i = before.indexOf(anchor); found < last && i < start - shift; i = before.indexOf(anchor, i + 1)) {
+        found = text.indexOf(anchor, found + 1);
+      }
+      for (const at of [found + shift, first + shift, last + shift]) {
+        if (positions.has(at)) continue;
+        positions.add(at);
+        const candidate = validate(at);
+        if (candidate !== undefined) return candidate;
+      }
+    }
+  }
+}
+
 // A copied image may be an editor fragment with no clipboard file or plain text.
-function containsImage(slice?: Slice): boolean {
-  let found = false;
+function countImages(slice?: Slice): number {
+  let count = 0;
   slice?.content.descendants(node => {
-    if (node.type.name === 'image') found = true;
-    return !found;
+    if (node.type.name === 'image') count++;
   });
-  return found;
+  return count;
 }
 
 export class MarkdownEditor {
   readonly editor: Editor;
+  cancelImageResize?: () => void;
   // Keep one mounted view, but never share its document, selection or undo stacks.
   private readonly tabStates = new WeakMap<NoteTab, { markdown: string; state: EditorState }>();
+  private readonly loaded = new WeakMap<NoteTab, { doc: DocNode; source: string }>();
+  private readonly originals = new WeakMap<DocNode, { source: string; rendered: string }>();
   private suppressUpdate = false;
   private readonly reading = new WeakMap<NoteTab, Map<Promise<boolean>, (tr: Transaction) => void>>();
 
@@ -1025,11 +1256,11 @@ export class MarkdownEditor {
     if (jobs?.size) for (const tr of transactions) for (const track of jobs.values()) track(tr);
   }
 
-  private importImages(opts: MarkdownEditorOptions, files: File[], pos?: number) {
+  private importImages(opts: MarkdownEditorOptions, files: File[], insertion?: number | Slice) {
     const tab = opts.activeTab();
     if (!tab || tab.awaitingRemote) return;
     let { doc } = this.editor.state;
-    const initial = pos === undefined ? this.editor.state.selection : TextSelection.near(doc.resolve(pos));
+    const initial = typeof insertion === 'number' ? TextSelection.near(doc.resolve(insertion)) : this.editor.state.selection;
     if (initial.$from.parent.type.spec.code || initial.$to.parent.type.spec.code) {
       opts.importFailed('code');
       return;
@@ -1059,19 +1290,36 @@ export class MarkdownEditor {
       }
       if (!target.content().eq(selected)) throw Error('selection changed');
       const tr = closeHistory(state.tr).setSelection(target);
-      for (const [i, url] of urls.entries()) {
-        const steps = tr.steps.length;
-        tr.replaceSelectionWith(state.schema.nodes.image.create({ src: markImport(tab, url), alt: files[i].name }));
-        if (tr.steps.length === steps) throw Error('image insertion failed');
+      const image = (i: number, original?: DocNode) => state.schema.nodes.image.create({
+        ...original?.attrs, src: markImport(tab, urls[i]), alt: original?.attrs.alt ?? files[i].name,
+      }, null, original?.marks);
+      if (insertion instanceof Slice) {
+        // Keep the parsed text, marks and nested blocks in the same undo step.
+        let index = 0;
+        const fill = (content: Fragment): Fragment => Fragment.fromArray(content.content.map(node => {
+          if (node.type.name === 'image') return image(index++, node);
+          return node.isLeaf ? node : node.copy(fill(node.content));
+        }));
+        tr.replaceSelection(new Slice(fill(insertion.content), insertion.openStart, insertion.openEnd));
+        if (!tr.docChanged) throw Error('image insertion failed');
+      } else {
+        for (const i of urls.keys()) {
+          const steps = tr.steps.length;
+          tr.replaceSelectionWith(image(i));
+          if (tr.steps.length === steps) throw Error('image insertion failed');
+        }
       }
-      if (!target.eq(state.selection) && pos === undefined) {
+      if (!target.eq(state.selection) && typeof insertion !== 'number') {
         tr.setSelection(state.selection.map(tr.doc, tr.mapping));
       }
-      if (active) this.editor.view.dispatch(tr);
-      else {
+      if (active) {
+        this.editor.view.dispatch(tr);
+        if (this.editor.state.doc === state.doc) return false;
+      } else {
         const {state: updated, transactions} = state.applyTransaction(tr);
         this.mapImages(tab, transactions);
-        const markdown = this.editor.markdown.serialize(updated.doc.toJSON());
+        if (!transactions.includes(tr)) throw Error('image insertion rejected');
+        const markdown = this.getMarkdown(tab, updated.doc);
         this.tabStates.set(tab, { state: updated, markdown });
         opts.imported(tab, markdown);
       }
@@ -1097,11 +1345,38 @@ export class MarkdownEditor {
     this.editor = new Editor({
       element: opts.element,
       extensions: [
+        Extension.create({
+          name: 'preserveSource',
+          addProseMirrorPlugins: () => [new Plugin({
+            filterTransaction: tr => {
+              if (!tr.docChanged || this.suppressUpdate || tr.getMeta('savedImages')) return true;
+              const original = this.originals.get(tr.before);
+              if (!original) return true;
+              const manager = this.editor.markdown!;
+              const rendered = manager.serialize(tr.doc.toJSON());
+              const source = this.applySourceEdit(original.source, original.rendered, rendered, tr);
+              if (source === undefined) {
+                if (this.editor.state.doc === tr.before) opts.unsafeEdit();
+                return false;
+              }
+              this.originals.set(tr.doc, {source, rendered});
+              return true;
+            },
+          })],
+        }),
+        // Serialize HTML outside Markdown emphasis so ** stays next to the marked text.
+        Underline,
+        TextColor,
+        TextHighlight,
+        scriptMark('sub'),
+        scriptMark('sup'),
+        LegacyEmphasis,
         StarterKit.configure({
           codeBlock: false,
           heading: false,
           paragraph: false,
           link: false,
+          underline: false,
         }),
         MarkdownLink.configure({ openOnClick: false, autolink: true }),
         PlainHeading,
@@ -1112,13 +1387,11 @@ export class MarkdownEditor {
         }),
         TaskList,
         GeminiTaskItem.configure({ nested: true }),
-        Table.configure({ resizable: false, renderWrapper: true }),
+        MarkdownTable.configure({ resizable: false, renderWrapper: true }),
         TableRow,
         TableHeader,
         TableCell,
-        GeminiImage.configure({ allowBase64: true, inline: true }),
-        TextColor,
-        TextHighlight,
+        GeminiImage(this).configure({ allowBase64: true, inline: true }),
         InlineMath,
         BlockMath,
         Placeholder.configure({
@@ -1147,7 +1420,7 @@ export class MarkdownEditor {
         },
         handleDrop: (view, event, slice) => {
           const imageFiles = Array.from(event.dataTransfer?.files ?? []).filter(f => f.type.startsWith('image/'));
-          if (!imageFiles.length && !containsImage(slice)) return false;
+          if (!imageFiles.length && !countImages(slice)) return false;
           const dropPos = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
           if (dropPos !== undefined && view.state.doc.resolve(dropPos).parent.type.spec.code) {
             opts.importFailed('code');
@@ -1162,18 +1435,25 @@ export class MarkdownEditor {
         handlePaste: (view, event, slice) => {
           const { $from, $to } = view.state.selection;
           const inCodeBlock = $from.parent.type.spec.code || $to.parent.type.spec.code;
-          if (inCodeBlock && containsImage(slice)) {
+          const clipboard = event.clipboardData;
+          const files = Array.from(clipboard?.items ?? []).filter(i => i.type.startsWith('image/'))
+            .map(i => i.getAsFile()).filter((file): file is File => !!file);
+          if (inCodeBlock && (files.length || countImages(slice))) {
             opts.importFailed('code');
             return true;
           }
-          const clipboard = event.clipboardData;
           if (!clipboard) return false;
 
-          const files = Array.from(clipboard.items).filter(i => i.type.startsWith('image/'))
-            .map(i => i.getAsFile()).filter((file): file is File => !!file);
           if (files.length) {
             event.preventDefault();
-            this.importImages(opts, files);
+            const images = countImages(slice);
+            // File-only clipboards can include filenames or object replacement characters.
+            const text = !images && slice?.content.textBetween(0, slice.content.size, '\n').replaceAll('\uFFFC', '').trim();
+            if (images ? images !== files.length : text && text !== files.map(f => f.name).join('\n')) {
+              opts.importFailed('mixed');
+            } else {
+              this.importImages(opts, files, images ? slice : undefined);
+            }
             return true;
           }
 
@@ -1182,13 +1462,27 @@ export class MarkdownEditor {
           const text = clipboard.getData('text/plain');
           const hasRichHtml = Boolean(
             html &&
-              /<(?:strong|b|em|i|u|s|h[1-6]|ul|ol|li|table|a\s|img\s|pre|blockquote|mark|math)\b|class=["'][^"']*katex|data-type=["'](?:inline|block)-math/i.test(
+              /<(?:strong|b|em|i|u|s|sub|sup|h[1-6]|ul|ol|li|table|a\s|img\s|pre|blockquote|mark|math)\b|class=["'][^"']*katex|data-type=["'](?:inline|block)-math/i.test(
                 html,
               ),
           );
+          if (!inCodeBlock && !hasRichHtml && sourceRisk(text)) {
+            const manager = this.editor.markdown!;
+            let lossless = false;
+            try { lossless = manager.serialize(manager.parse(text)) === text; } catch { /* Keep the original text. */ }
+            // A bare HTML fragment pasted as plain text would otherwise insert literal tags.
+            if (!lossless || (/<su[bp]>/i.test(text) && !looksLikeMarkdown(text))) {
+              event.preventDefault();
+              const tab = opts.activeTab();
+              if (tab && !tab.awaitingRemote) this.pasteOriginal(tab.content, text, opts);
+              return true;
+            }
+          }
           if (!inCodeBlock && !hasRichHtml && text && looksLikeMarkdown(text)) {
             event.preventDefault();
-            this.editor.commands.insertContent(text, { contentType: 'markdown' });
+            const blocks = this.editor.markdown!.parse(text).content ?? [];
+            const inline = blocks.length === 1 && blocks[0].type === 'paragraph' && !text.includes('\n');
+            this.editor.commands.insertContent(inline ? blocks[0].content ?? [] : blocks);
             return true;
           }
           return false;
@@ -1256,17 +1550,86 @@ export class MarkdownEditor {
     }
   }
 
-  getMarkdown(): string {
-    const { doc } = this.editor.state;
-    // Tiptap's serialize() collapses whitespace-only documents to "".
-    if (doc.childCount > 1 && doc.content.content.every(n => n.type.name === 'paragraph' && !n.content.size)) {
-      return '\n\n'.repeat(doc.childCount - 1);
+  private applySourceEdit(source: string, before: string, after: string, tr: Transaction) {
+    const { doc } = tr;
+    const matches = (candidate: string) => {
+      try {
+        const parsed = this.editor.schema.nodeFromJSON(this.editor.markdown!.parse(candidate));
+        return parsed.eq(doc) || (parsed.lastChild?.type.name !== 'paragraph' &&
+          doc.lastChild?.type.name === 'paragraph' && !doc.lastChild.content.size &&
+          parsed.eq(doc.cut(0, doc.content.size - doc.lastChild.nodeSize)));
+      } catch { return false; }
+    };
+    // A pixel resize can switch between style and width. Patch the entire size, never just its digits.
+    if (/<img\b/i.test(source)) {
+      const pos = tr.before.content.findDiffStart(doc.content);
+      const old = pos === null ? null : tr.before.nodeAt(pos);
+      const next = pos === null ? null : doc.nodeAt(pos);
+      if (old?.type.name === 'image' && next?.type === old.type && old.attrs.width !== next.attrs.width) {
+        for (const tag of source.matchAll(/<img\b(?:[^<>'"]|"[^"]*"|'[^']*')*>/gi)) {
+          const resized = resizeImageTag(tag[0], imageWidth(next.attrs.width));
+          if (resized === tag[0]) continue;
+          const candidate = source.slice(0, tag.index) + resized + source.slice(tag.index + tag[0].length);
+          if (matches(candidate)) return candidate;
+        }
+      }
     }
-    return this.editor.getMarkdown();
+    // Moving the first bracket away from column zero changes its escape, not the user's text.
+    if (before.includes('&#91;') || after.includes('&#91;')) {
+      const literal = (text: string) => text.replace(/&#91;|\\\[/g, '[').replace(/\\\]/g, ']');
+      const raw = patchSource(source, literal(before), literal(after), matches);
+      if (raw !== undefined) return raw;
+    }
+    const result = patchSource(source, before, after, matches);
+    if (result !== undefined || !source.includes('<img ')) return result;
+    // Removing the last width attribute can also change the generated tag's closing syntax.
+    const html = (text: string) => text.replace(/(<img [^>]+) \/>/g, '$1>');
+    return patchSource(source, html(before), html(after), matches);
   }
 
-  getPlainText(): string {
-    const { doc } = this.editor.state;
+  private pasteOriginal(source: string, text: string, opts: MarkdownEditorOptions) {
+    if (!source) return opts.pasteSource(text, text.length);
+    // Locate the rendered selection in the original without dispatching a provisional edit.
+    let marker = '\uE000';
+    while (source.includes(marker)) marker += '\uE001';
+    const { doc, tr } = this.editor.state;
+    tr.insertText(marker);
+    const manager = this.editor.markdown!;
+    const mapped = this.applySourceEdit(source, manager.serialize(doc.toJSON()), manager.serialize(tr.doc.toJSON()), tr);
+    if (!mapped || !mapped.includes(marker)) return opts.unsafeEdit();
+    const at = mapped.indexOf(marker);
+    opts.pasteSource(mapped.slice(0, at) + text + mapped.slice(at + marker.length), at + text.length);
+  }
+
+  private preserveSource(doc: DocNode, source: string) {
+    const risk = sourceRisk(source);
+    if (!risk) return;
+    const rendered = this.editor.markdown!.serialize(doc.toJSON());
+    if (rendered !== source) this.originals.set(doc, {source, rendered});
+    return risk;
+  }
+
+  getMarkdown(tab: NoteTab, doc = this.editor.state.doc): string {
+    const initial = this.loaded.get(tab);
+    if (initial?.doc.eq(doc)) return initial.source;
+    const original = this.originals.get(doc);
+    if (original) return original.source;
+    // Tiptap's serialize() collapses whitespace-only documents to "".
+    if (doc.childCount > 1 && doc.content.content.every(n => n.type.name === 'paragraph' && !n.content.size)) {
+      return preserveLineEndings('\n\n'.repeat(doc.childCount - 1), tab.content);
+    }
+    let text = this.editor.markdown!.serialize(doc.toJSON());
+    // A single final newline belongs to the file, not an empty paragraph.
+    if (text && !text.endsWith('\n') && initial && /[^\r\n]\r?\n$/.test(initial.source)) text += '\n';
+    return preserveLineEndings(text, tab.content);
+  }
+
+  getPlainText(source?: string): string {
+    let { doc } = this.editor.state;
+    if (source !== undefined) {
+      try { doc = this.editor.schema.nodeFromJSON(this.editor.markdown!.parse(source)); }
+      catch { return source; }
+    }
     return doc.textBetween(0, doc.content.size, '\n', ' ');
   }
 
@@ -1351,7 +1714,7 @@ export class MarkdownEditor {
     const cached = this.tabStates.get(tab);
     const state = mounted ? this.editor.state : cached?.markdown === submitted ? cached.state : undefined;
     if (!state) return false;
-    const tr = state.tr.setMeta('addToHistory', false);
+    const tr = state.tr.setMeta('addToHistory', false).setMeta('savedImages', true);
     state.doc.descendants((node, pos) => {
       if (node.type.name !== 'image' || !node.attrs.src) return;
       const src = replace(node.attrs.src);
@@ -1360,6 +1723,7 @@ export class MarkdownEditor {
     if (!tr.docChanged) return false;
     const {state: updated, transactions} = state.applyTransaction(tr);
     this.mapImages(tab, transactions);
+    this.preserveSource(updated.doc, tab.content);
     this.tabStates.set(tab, { markdown: tab.content, state: updated });
     if (mounted) this.editor.view.updateState(updated);
     return true;
@@ -1371,7 +1735,7 @@ export class MarkdownEditor {
     this.tabStates.set(tab, { markdown: tab.content, state: this.editor.state });
   }
 
-  loadTab(tab: NoteTab): void {
+  loadTab(tab: NoteTab) {
     closeMathPopover();
     const cached = this.tabStates.get(tab);
     if (cached && cached.markdown === tab.content) {
@@ -1399,7 +1763,10 @@ export class MarkdownEditor {
         .setMeta('addToHistory', false)
         .setContent(markdown, { contentType: 'markdown', emitUpdate: false })
         .run();
+      this.loaded.set(tab, { doc: this.editor.state.doc, source: tab.content });
+      const risk = this.preserveSource(this.editor.state.doc, tab.content);
       if (cached) this.restoreFolds(cached.state);
+      return risk;
     } finally {
       this.suppressUpdate = false;
     }
@@ -1408,13 +1775,17 @@ export class MarkdownEditor {
   private restoreFolds(previous: EditorState): void {
     const folded = headingFoldPluginKey.getState(previous);
     if (!folded?.size) return;
-    const headingBlocks = inspectTopLevelBlocks(previous.doc).filter(
-      (b) => b.isHeading && b.level >= 1 && b.level <= 5,
-    );
+    const headings = (doc: DocNode) => inspectTopLevelBlocks(doc)
+      .filter(b => b.isHeading && b.level >= 1 && b.level <= 5)
+      .map(b => ({ pos: b.pos, key: JSON.stringify(doc.nodeAt(b.pos)!.toJSON()) }));
+    const before = headings(previous.doc), after = headings(this.editor.state.doc);
     const indices: number[] = [];
-    headingBlocks.forEach((b, idx) => {
-      if (folded.has(b.pos)) indices.push(idx);
-    });
+    // A source edit can insert or remove headings. Never hide an ambiguous section.
+    for (const { pos, key } of before) {
+      if (!folded.has(pos) || before.filter(b => b.key === key).length !== 1) continue;
+      const index = after.findIndex(b => b.key === key);
+      if (index >= 0 && !after.some((b, i) => i !== index && b.key === key)) indices.push(index);
+    }
     const tr = this.editor.state.tr.setMeta(headingFoldPluginKey, {
       type: 'setIndices',
       indices,
@@ -1430,7 +1801,8 @@ export class MarkdownEditor {
     const items: OutlineItem[] = [];
     this.editor.state.doc.descendants((node, pos) => {
       if (node.type.name === 'heading') {
-        const text = node.textContent.trim();
+        const text = node.textBetween(0, node.content.size, '', leaf =>
+          leaf.type.name === 'inlineMath' ? '$' + leaf.attrs.latex + '$' : '').trim();
         if (text) {
           items.push({
             id: `h-${pos}`,
@@ -1457,13 +1829,14 @@ export class MarkdownEditor {
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
-  setSearch(query: string, activeIndex: number): { total: number; current: number } {
+  get search(): SearchState {
+    return searchPluginKey.getState(this.editor.state)!;
+  }
+
+  setSearch(query: string, activeIndex: number): SearchState {
     const tr = this.editor.state.tr.setMeta(searchPluginKey, { query, activeIndex });
     this.editor.view.dispatch(tr);
-    const state = searchPluginKey.getState(this.editor.state);
-    if (!state || !state.matches.length) {
-      return { total: 0, current: 0 };
-    }
+    const state = this.search;
     const target = state.matches[state.activeIndex];
     if (target) {
       const unfoldTr = this.editor.state.tr.setMeta(headingFoldPluginKey, {
@@ -1471,11 +1844,9 @@ export class MarkdownEditor {
         pos: target.from,
       } satisfies HeadingFoldMeta);
       this.editor.view.dispatch(unfoldTr);
-      const domAt = this.editor.view.domAtPos(target.from);
-      const el = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      this.editor.view.dom.querySelector('.search-match-active')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-    return { total: state.matches.length, current: state.activeIndex + 1 };
+    return state;
   }
 
   isInTable(): boolean {

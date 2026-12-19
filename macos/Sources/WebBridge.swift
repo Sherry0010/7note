@@ -191,23 +191,16 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             onReady?()
 
         case "loadSession":
+            var session: [String: Any]
             if let override = initialSessionOverride {
                 initialSessionOverride = nil
-                var merged = sessions.loadPreferences()
-                for (k, v) in override { merged[k] = v }
-                merged["windowId"] = windowId
-                merged["windowCount"] = getWindowCount?() ?? 1
-                reply(callbackId, result: merged)
-            } else if var saved = sessions.loadWindowSession(windowId: windowId) {
-                saved["windowId"] = windowId
-                saved["windowCount"] = getWindowCount?() ?? 1
-                reply(callbackId, result: saved)
+                session = sessions.loadPreferences().merging(override) { _, value in value }
             } else {
-                var prefs = sessions.loadPreferences()
-                prefs["windowId"] = windowId
-                prefs["windowCount"] = getWindowCount?() ?? 1
-                reply(callbackId, result: prefs)
+                session = sessions.loadWindowSession(windowId: windowId) ?? sessions.loadPreferences()
             }
+            session.removeValue(forKey: "windowId")
+            session.removeValue(forKey: "windowCount")
+            reply(callbackId, result: session)
 
         case "saveSession":
             let saved = !sessionClosed && ((payload as? [String: Any]).map {
@@ -479,10 +472,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             }
 
         case "setDefaultMarkdownApp":
-            setAsDefaultMarkdownApp { ok, errorMsg in
+            Self.setAsDefaultMarkdownApp { error in
                 var res = self.currentAppSettings()
-                res["ok"] = ok
-                if let err = errorMsg { res["error"] = err }
+                res["ok"] = error == nil
+                res["error"] = error
                 self.reply(callbackId, result: res)
             }
 
@@ -490,17 +483,19 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         case "sshListHosts":
             DispatchQueue.global(qos: .userInitiated).async {
                 let hosts = SSHManager.shared.listHosts()
-                DispatchQueue.main.async { self.reply(callbackId, result: hosts) }
+                self.reply(callbackId, result: hosts, error: hosts == nil ? "无法读取 ssh_hosts.json" : nil)
             }
 
         case "sshSaveHost":
             if let dict = payload as? [String: Any] {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let saved = SSHManager.shared.saveCustomHost(dict)
-                    let hosts = SSHManager.shared.listHosts()
-                    DispatchQueue.main.async {
-                        self.reply(callbackId, result: ["ok": true, "hostId": saved.id, "hosts": hosts])
+                    guard let saved = SSHManager.shared.saveCustomHost(dict) else {
+                        self.reply(callbackId, result: ["ok": false])
+                        return
                     }
+                    var result: [String: Any] = ["ok": true, "hostId": saved.id]
+                    result["hosts"] = SSHManager.shared.listHosts()
+                    self.reply(callbackId, result: result)
                 }
             } else {
                 reply(callbackId, result: ["ok": false])
@@ -509,9 +504,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         case "sshRemoveHost":
             if let id = (payload as? [String: Any])?["hostId"] as? String {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let removed = SSHManager.shared.removeCustomHost(id: id)
-                    let hosts = SSHManager.shared.listHosts()
-                    self.reply(callbackId, result: ["ok": removed, "hosts": hosts])
+                    var result: [String: Any] = ["ok": SSHManager.shared.removeCustomHost(id: id)]
+                    result["hosts"] = SSHManager.shared.listHosts()
+                    self.reply(callbackId, result: result)
                 }
             } else {
                 reply(callbackId, result: ["ok": false])
@@ -811,11 +806,12 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
     // MARK: - Native Panels & Default Directory Helpers
 
+    private static let markdownType = UTType("net.daringfireball.markdown") ?? UTType(filenameExtension: "md")
+
     private func currentAppSettings() -> [String: Any] {
         let notesDir = storedDirectory(forKey: Self.defaultDirKey)?.path ?? ""
         let pdfDir = storedDirectory(forKey: Self.defaultPdfDirKey)?.path ?? ""
-        let mdType = UTType("net.daringfireball.markdown") ?? UTType(filenameExtension: "md")
-        let defaultAppURL = mdType.flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+        let defaultAppURL = Self.markdownType.flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }
         let isDefault = defaultAppURL?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL
             || defaultAppURL?.lastPathComponent == "7note.app"
         let defaultAppName = defaultAppURL?.deletingPathExtension().lastPathComponent ?? "未设置"
@@ -831,15 +827,14 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         ]
     }
 
-    private func setAsDefaultMarkdownApp(completion: @escaping (Bool, String?) -> Void) {
-        let mdType = UTType("net.daringfireball.markdown") ?? UTType(filenameExtension: "md")
-        guard let type = mdType else {
-            completion(false, "无法识别 Markdown 文件类型")
+    static func setAsDefaultMarkdownApp(completion: @escaping (String?) -> Void) {
+        guard let type = markdownType else {
+            completion("无法识别 Markdown 文件类型")
             return
         }
         NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpen: type) { error in
             DispatchQueue.main.async {
-                completion(error == nil, error?.localizedDescription)
+                completion(error?.localizedDescription)
             }
         }
     }

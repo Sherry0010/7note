@@ -14,7 +14,6 @@ struct SSHHostProfile: Codable {
     var defaultPath: String
     var pinnedDirs: [String]
     var source: String // "ssh_config" | "custom"
-    var hasKeychainPassword: Bool?
 }
 
 /// Resolve the final destination with OpenSSH (-G), including configuration
@@ -139,25 +138,23 @@ final class SSHManager {
 
     // MARK: - Host List & Persistence
 
-    private func loadStoredMeta() -> StoredMeta {
-        guard let data = try? Data(contentsOf: configStoreURL),
-              let meta = try? JSONDecoder().decode(StoredMeta.self, from: data) else {
-            return StoredMeta()
-        }
-        return meta
+    private func loadStoredMeta() -> StoredMeta? {
+        // Only an absent file is a new store. Never replace unreadable or malformed profiles.
+        var info = stat()
+        guard lstat(configStoreURL.path, &info) == 0 else { return errno == ENOENT ? StoredMeta() : nil }
+        guard info.st_mode & S_IFMT == S_IFREG, let data = try? Data(contentsOf: configStoreURL) else { return nil }
+        return try? JSONDecoder().decode(StoredMeta.self, from: data)
     }
 
-    @discardableResult private func saveStoredMeta(_ meta: StoredMeta) -> Bool {
+    private func saveStoredMeta(_ meta: StoredMeta) -> Bool {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? enc.encode(meta) else { return false }
         return (try? data.write(to: configStoreURL, options: .atomic)) != nil
     }
 
-    func listHosts() -> [[String: Any]] {
-        lock.lock()
-        let meta = loadStoredMeta()
-        lock.unlock()
+    func listHosts() -> [[String: Any]]? {
+        guard let meta = lock.withLock({ loadStoredMeta() }) else { return nil }
 
         return (parseSSHConfig() + meta.customHosts).map { h in
             var result: [String: Any] = [
@@ -171,7 +168,6 @@ final class SSHManager {
                 "defaultPath": "~",
                 "pinnedDirs": [String](),
                 "source": h.source,
-                "hasKeychainPassword": loadLogin(hostId: h.id) != nil,
                 "connected": false,
             ]
             if let current = channel(profile: h.id), resolve(h) == current.endpoint, masterIsRunning(current) {
@@ -189,17 +185,11 @@ final class SSHManager {
     }
 
     func findHost(id: String) -> SSHHostProfile? {
-        lock.lock()
-        let meta = loadStoredMeta()
-        lock.unlock()
-
-        if let c = meta.customHosts.first(where: { $0.id == id }) {
-            return c
-        }
-        return parseSSHConfig().first(where: { $0.id == id })
+        let custom = lock.withLock { loadStoredMeta()?.customHosts.first { $0.id == id } }
+        return custom ?? parseSSHConfig().first { $0.id == id }
     }
 
-    func saveCustomHost(_ dict: [String: Any]) -> SSHHostProfile {
+    func saveCustomHost(_ dict: [String: Any]) -> SSHHostProfile? {
         let rawId = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = (rawId != nil && !rawId!.isEmpty) ? rawId! : "custom_\(UUID().uuidString.prefix(8))"
         let alias = ((dict["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -221,12 +211,12 @@ final class SSHManager {
             proxyJump: proxyJump.isEmpty ? nil : proxyJump,
             defaultPath: defaultPath,
             pinnedDirs: [defaultPath],
-            source: "custom",
-            hasKeychainPassword: nil
+            source: "custom"
         )
 
         lock.lock()
-        var meta = loadStoredMeta()
+        defer { lock.unlock() }
+        guard var meta = loadStoredMeta() else { return nil }
         if let idx = meta.customHosts.firstIndex(where: { $0.id == id }) {
             var updated = profile
             updated.pinnedDirs = meta.customHosts[idx].pinnedDirs
@@ -235,10 +225,7 @@ final class SSHManager {
             meta.customHosts.append(profile)
         }
         meta.overrides["pending:" + id] = HostOverride(defaultPath: defaultPath, pinnedDirs: [defaultPath])
-        saveStoredMeta(meta)
-        lock.unlock()
-
-        return profile
+        return saveStoredMeta(meta) ? profile : nil
     }
 
     func removeCustomHost(id: String) -> Bool {
@@ -248,8 +235,8 @@ final class SSHManager {
         defer { state.lock.unlock() }
         guard channel(profile: id) == nil else { return false }
         let removed = lock.withLock {
-            var meta = loadStoredMeta()
-            guard let index = meta.customHosts.firstIndex(where: { $0.id == id }) else { return false }
+            guard var meta = loadStoredMeta(),
+                  let index = meta.customHosts.firstIndex(where: { $0.id == id }) else { return false }
             meta.customHosts.remove(at: index)
             meta.overrides.removeValue(forKey: id)
             meta.overrides.removeValue(forKey: "pending:" + id)
@@ -262,20 +249,20 @@ final class SSHManager {
         return true
     }
 
-    private func bindDefaultDirectory(_ channel: Channel) {
+    private func bindDefaultDirectory(_ channel: Channel) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        var meta = loadStoredMeta()
-        guard let pending = meta.overrides.removeValue(forKey: "pending:" + channel.profile) else { return }
+        guard var meta = loadStoredMeta() else { return false }
+        guard let pending = meta.overrides.removeValue(forKey: "pending:" + channel.profile) else { return true }
         meta.overrides[channel.directoryKey] = pending
-        saveStoredMeta(meta)
+        return saveStoredMeta(meta)
     }
 
     func togglePinnedDir(hostId: String, dirPath: String) -> [String]? {
         guard let current = channel(handle: hostId) else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        var meta = loadStoredMeta()
+        guard var meta = loadStoredMeta() else { return nil }
         var settings = meta.overrides[current.directoryKey] ?? HostOverride()
         var pins = settings.pinnedDirs ?? ["~"]
         if let existing = pins.firstIndex(of: dirPath) {
@@ -285,8 +272,7 @@ final class SSHManager {
         }
         settings.pinnedDirs = pins
         meta.overrides[current.directoryKey] = settings
-        saveStoredMeta(meta)
-        return pins
+        return saveStoredMeta(meta) ? pins : nil
     }
 
     // MARK: - ~/.ssh/config Parser
@@ -317,8 +303,7 @@ final class SSHManager {
                     proxyJump: proxyJump,
                     defaultPath: "~",
                     pinnedDirs: ["~"],
-                    source: "ssh_config",
-                    hasKeychainPassword: nil
+                    source: "ssh_config"
                 ))
             }
         }
@@ -572,7 +557,9 @@ final class SSHManager {
         }
         let channel = Channel(id: id, profile: hostId, endpoint: endpoint,
                               identity: endpoint.identity(fingerprint: fingerprint), directory: directory)
-        if host.source == "custom" { bindDefaultDirectory(channel) }
+        if host.source == "custom" && !bindDefaultDirectory(channel) {
+            return ["connected": false, "error": "无法保存 SSH 默认目录，请检查 ssh_hosts.json 和目录权限"]
+        }
         if let pw = explicit, saveToKeychain {
             saveLogin(hostId: hostId, login: SavedLogin(endpoint: endpoint, fingerprint: fingerprint, password: pw))
         }
@@ -712,77 +699,17 @@ final class SSHManager {
 
     /// Lists only subdirectories and Markdown files (.md/.markdown/.mdown/.mkd) in remotePath.
     func listDirectory(hostId: String, remotePath: String) -> [String: Any] {
-        let rawPath = remotePath.isEmpty ? "~" : remotePath
-        let expandedExpr: String
-        if rawPath == "~" {
-            expandedExpr = "\"$HOME\""
-        } else if rawPath.hasPrefix("~/") {
-            let sub = String(rawPath.dropFirst(2))
-            expandedExpr = "\"$HOME\"/\(shQuote(sub))"
-        } else {
-            expandedExpr = shQuote(rawPath)
+        let result = fileCommand(hostId: hostId, ["op": "list", "path": remotePath.isEmpty ? "~" : remotePath])
+        guard result["ok"] as? Bool == true else { return result }
+        guard let path = result["path"] as? String, path.hasPrefix("/"),
+              var entries = result["entries"] as? [[String: Any]] else {
+            return ["ok": false, "error": "无法确认远程目录"]
         }
-
-        let cmd = """
-        DIR=\(expandedExpr)
-        if [ ! -d "$DIR" ]; then echo "__ERR__NOT_DIR"; exit 1; fi
-        REALDIR=$(cd "$DIR" 2>/dev/null && pwd)
-        printf '__DIR__\\t%s\\n' "$REALDIR"
-        for f in "$REALDIR"/*; do
-          [ -e "$f" ] || continue
-          name="${f##*/}"
-          case "$name" in
-            node_modules|__pycache__|.git|.venv|venv|dist|build) continue ;;
-          esac
-          if [ -d "$f" ]; then
-            printf 'D\\t%s\\t%s\\t0\\n' "$name" "$f"
-          elif [ -f "$f" ]; then
-            case "$name" in
-              *.md|*.markdown|*.mdown|*.mkd|*.MD)
-                mt=$(stat -c %Y -- "$f" 2>/dev/null || stat -f %m -- "$f" 2>/dev/null || echo 0)
-                printf 'F\\t%s\\t%s\\t%s\\n' "$name" "$f" "$mt"
-                ;;
-            esac
-          fi
-        done
-        """
-
-        let res = runRemoteCommand(hostId: hostId, remoteShell: cmd, timeout: 10)
-        guard res.exitCode == 0 else {
-            return ["ok": false, "error": res.stderr.isEmpty ? "无法读取远程目录" : res.stderr]
+        entries.sort {
+            let a = $0["isDir"] as? Bool == true, b = $1["isDir"] as? Bool == true
+            return a != b ? a : ($0["name"] as? String ?? "").localizedStandardCompare($1["name"] as? String ?? "") == .orderedAscending
         }
-
-        var resolvedDir = rawPath
-        var dirs: [[String: Any]] = []
-        var files: [[String: Any]] = []
-
-        for line in res.stdout.components(separatedBy: .newlines) where !line.isEmpty {
-            let cols = line.components(separatedBy: "\t")
-            if cols.count >= 2 && cols[0] == "__DIR__" {
-                resolvedDir = cols[1]
-            } else if cols.count >= 4 {
-                let kind = cols[0]
-                let name = cols[1]
-                let path = cols[2]
-                let mtime = Int(cols[3]) ?? 0
-                let item: [String: Any] = [
-                    "name": name,
-                    "path": path,
-                    "isDir": kind == "D",
-                    "mtime": mtime,
-                ]
-                if kind == "D" { dirs.append(item) } else { files.append(item) }
-            }
-        }
-
-        dirs.sort { (($0["name"] as? String) ?? "").localizedStandardCompare(($1["name"] as? String) ?? "") == .orderedAscending }
-        files.sort { (($0["name"] as? String) ?? "").localizedStandardCompare(($1["name"] as? String) ?? "") == .orderedAscending }
-
-        return [
-            "ok": true,
-            "path": resolvedDir,
-            "entries": dirs + files,
-        ]
+        return ["ok": true, "path": path, "entries": entries]
     }
 
     // Use the exact bytes read to establish the editor's baseline. Second-level
@@ -839,7 +766,17 @@ final class SSHManager {
         os.fchmod(dest, stat.S_IMODE(s.st_mode))
         # POSIX ACLs live in extended attributes on Linux. Also remove an ACL
         # inherited from the destination directory if the original had none.
-        if hasattr(os, 'listxattr'):
+        if sys.platform == 'darwin':
+            # macOS Python lacks os.listxattr. Copy ACLs and xattrs, never the original data.
+            try:
+                import ctypes
+                copy = ctypes.CDLL(None, use_errno=True).fcopyfile
+            except (ImportError, AttributeError):
+                raise ValueError('服务器无法保留原文件属性，已停止覆盖')
+            if copy(src, dest, None, 1 | 4):  # COPYFILE_ACL | COPYFILE_XATTR
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
+        elif hasattr(os, 'listxattr'):
             source = set(os.listxattr(src))
             for name in set(os.listxattr(dest)) - source:
                 os.removexattr(dest, name)
@@ -850,6 +787,45 @@ final class SSHManager {
         current = os.fstat(dest)
         if (s.st_mode, s.st_uid, s.st_gid) != (current.st_mode, current.st_uid, current.st_gid):
             raise ValueError('无法保留原文件的权限、所有者或所属组')
+
+    def exchange(a, b):
+        # Exchange requires both names to exist. A plain rename would recreate
+        # a moved note and discard a competing editor's last-moment write.
+        unsupported = '服务器不支持原子交换，已停止覆盖。请检查 Python ctypes 和文件系统支持'
+        try:
+            import ctypes, errno
+            libc = ctypes.CDLL(None, use_errno=True)
+            a, b = os.fsencode(a), os.fsencode(b)
+            if sys.platform == 'linux':
+                rc = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+            elif sys.platform == 'darwin':
+                rc = libc.renamex_np(a, b, 2)  # RENAME_SWAP
+            else:
+                raise ValueError(unsupported)
+        except (ImportError, AttributeError):
+            raise ValueError(unsupported)
+        if rc:
+            code = ctypes.get_errno()
+            if code in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+                raise ValueError(unsupported)
+            raise OSError(code, os.strerror(code))
+
+    def matches(f, before, after, revision):
+        # The exchange itself changes ctime. Check the inode and its bytes
+        # through the still-open descriptor, never through a replaced path.
+        def properties(s):
+            return s.st_dev, s.st_ino, s.st_nlink, s.st_uid, s.st_gid, s.st_mode, s.st_size, s.st_mtime_ns
+        if properties(before) != properties(after):
+            return False
+        f.seek(0)
+        return digest(f) == revision
+
+    def conflict(path):
+        regular(os.lstat(path))
+        other = read(path)
+        if 'error' in other:
+            return dict(saved=False, **other)
+        return dict(saved=False, conflict=True, revision=other['revision'], remoteMtime=other['mtime'])
 
     def write(path):
         before = os.lstat(path)
@@ -874,37 +850,62 @@ final class SSHManager {
             raw = request['content'].encode('utf-8')
             new_revision = hashlib.sha256(raw).hexdigest()
             out, tmp = tempfile.mkstemp(prefix='.7note-', dir=os.path.dirname(path))
+            cleanup = os.fstat(out)
             try:
-                with os.fdopen(out, 'wb') as f:
+                with os.fdopen(out, 'w+b') as f:
+                    fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     f.write(raw)
                     f.flush()
                     restore_permissions(fd, out, s)
                     os.fsync(out)
                     written = os.fstat(out)
-                # An external editor may not honor flock, and some filesystems
-                # have coarse timestamps. Recheck the bytes after staging.
-                src.seek(0)
-                if digest(src) != current or stamp(os.lstat(path)) != stamp(s):
-                    other = read(path)
-                    if 'error' in other:
-                        return dict(saved=False, **other)
-                    return dict(saved=False, conflict=True, revision=other['revision'], remoteMtime=other['mtime'])
-                os.replace(tmp, path)
-                tmp = None
-                final = os.lstat(path)
-                if (written.st_ino, written.st_uid, written.st_gid, written.st_mode) != (
-                    final.st_ino, final.st_uid, final.st_gid, final.st_mode
-                ):
-                    raise ValueError('替换后文件发生变化，请重新检查远程文件')
-                return dict(saved=True, revision=new_revision, mtime=int(written.st_mtime))
+                    src.seek(0)
+                    if digest(src) != current or stamp(os.lstat(path)) != stamp(s):
+                        return conflict(path)
+                    exchange(tmp, path)
+                    cleanup = None  # tmp now holds someone else's file.
+                    try:
+                        old, final = os.lstat(tmp), os.lstat(path)
+                        accepted = matches(src, s, old, current)
+                        if (not matches(f, written, final, new_revision) or
+                                stamp(os.lstat(path)) != stamp(final) or stamp(os.lstat(tmp)) != stamp(old)):
+                            raise ValueError('交换后文件发生变化')
+                        if not accepted:
+                            exchange(tmp, path)
+                            # Another writer may have won the race to rollback.
+                            staged = os.lstat(tmp)
+                            if not matches(f, written, staged, new_revision) or stamp(os.lstat(tmp)) != stamp(staged):
+                                raise ValueError('回滚期间文件发生变化')
+                        os.unlink(tmp)
+                    except (ValueError, OSError) as exc:
+                        raise ValueError('无法确认远程保存结果，请检查原路径和恢复文件 %s · %s' % (tmp, exc))
+                    if not accepted:
+                        return conflict(path)
+                    return dict(saved=True, revision=new_revision, mtime=int(written.st_mtime))
             finally:
-                if tmp:
+                if cleanup and os.path.samestat(cleanup, os.lstat(tmp)):
                     os.unlink(tmp)
 
     op = request['op']
     if op == 'check':
         result = dict(ok=True, files={p: read(p) for p in request['paths']},
                       images={p: read(p, image=True) for p in request['images']})
+    elif op == 'list':
+        try:
+            path = os.path.abspath(os.path.expanduser(request['path']))
+            os.chdir(path)  # Fail before enumerating if the directory cannot be entered.
+            entries = []
+            with os.scandir('.') as items:
+                for item in items:
+                    name = item.name
+                    if name.startswith('.') or name in ('node_modules', '__pycache__', 'venv', 'dist', 'build'):
+                        continue
+                    directory = item.is_dir()
+                    if directory or (name.lower().endswith(('.md', '.markdown', '.mdown', '.mkd')) and item.is_file()):
+                        entries.append(dict(name=name, isDir=directory, path=os.path.join(path, name)))
+            result = dict(ok=True, path=path, entries=entries)
+        except (ValueError, OSError) as exc:
+            result = dict(ok=False, error=str(exc))
     elif op == 'create':
         try:
             # Atomically refuse existing files, including dangling symlinks.
@@ -984,6 +985,7 @@ final class SSHManager {
     }
 
     func createRemoteFile(hostId: String, dirPath: String, fileName: String) -> [String: Any] {
+        guard dirPath.hasPrefix("/") else { return ["ok": false, "error": "无法确认远程目录"] }
         guard !fileName.isEmpty, !fileName.contains("/") else {
             return ["ok": false, "error": "文件名无效"]
         }

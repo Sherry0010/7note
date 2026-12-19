@@ -33,7 +33,8 @@ window.clearTimeout = id => { timers.delete(id); clear(id); };
 
 cmd('openFiles', [{ filePath: path, title: 'Sample.md', content: '# 试验记录' }]);
 cmd('toggleMode');
-edit('# 第一版\n\n结果 $x=3$');
+const firstVersion = '# 第一版\n\n结果 $x=3$，H<sub>2</sub>O，10<sup>6</sup>';
+edit(firstVersion);
 history();
 await check(() => versions().length === 2 && preview() === '试验记录', 'pre-edit snapshot');
 $('version-create').click();
@@ -42,8 +43,10 @@ $('version-note').value = '保留公式';
 $('version-submit').click();
 await check(() => versions()[0]?.textContent.includes('评审稿') && versions()[0].textContent.includes('保留公式'), 'named version');
 await check(() => $('version-preview').querySelector('.katex'), 'formula preview');
+await check(() => $('version-preview').querySelector('sub')?.textContent === '2' &&
+  $('version-preview').querySelector('sup')?.textContent === '6', 'scientific units in history');
 $('version-source').click();
-await check(() => preview() === '# 第一版\n\n结果 $x=3$', 'exact Markdown');
+await check(() => preview() === firstVersion, 'exact Markdown');
 cmd('undo');
 await check(() => source.value === preview(), 'read-only modal');
 close();
@@ -70,6 +73,31 @@ await check(() => preview()?.includes('图片') && !$('version-preview').querySe
 $('version-source').click();
 await check(() => preview() === '![x](about:blank#image-not-backed-up)\n![y](./assets/y.png)', 'no embedded image bytes');
 close();
+const sampleURI = 'data:image/png;base64,QUJDREVGRw==';
+const examples = ['~~~md', '![example](' + sampleURI + ')', '~~~', '',
+  '    <img src="' + sampleURI + '">', '', '示例 ' + sampleURI, '\x60![x](' + sampleURI + ')\x60',
+  '[link](' + sampleURI + ')', '', '[unused]: ' + sampleURI].join('\n');
+const mixedImages = uri => examples + '\n\n![x][pic]\n\n[pic]: <' + uri + '>\n\n<img src="' + uri +
+  '">\n\n![bracket \x60]\x60](' + uri + ')';
+edit(mixedImages(sampleURI) + '\n\n<img src=" ' + sampleURI + '">');
+cmd('quickBackup');
+history();
+await check(() => versions().length === 4, 'mixed snapshot');
+$('version-source').click();
+const hidden = 'about:blank#image-not-backed-up';
+await check(() => preview() === mixedImages(hidden) + '\n\n<img src="' + hidden + '">',
+  'only image references are redacted, even when a code example has the identical URI');
+close();
+edit(examples);
+cmd('quickBackup');
+edit(examples + '\n改动');
+history();
+await check(() => versions().length === 5, 'code sample ready for restore');
+$('version-source').click();
+await check(() => preview() === examples, 'snapshot keeps code and prose intact');
+$('version-restore').click();
+$('version-confirm').click();
+await check(() => !$('version-history').open && source.value === examples, 'code samples do not block restore');
 cmd('selectTabIndex', 0);
 $('toggle-autosave').click();
 edit('恢复前的内容');
@@ -88,7 +116,7 @@ $('version-confirm').click();
 await check(() => $('version-prompt').textContent.includes('Test failure') && source.value === '恢复前的内容', 'abort on backup failure');
 window.__sevenNoteReceive = receive;
 $('version-confirm').click();
-await check(() => !$('version-history').open && source.value === '# 第一版\n\n结果 $x=3$', 'restore to editor');
+await check(() => !$('version-history').open && source.value === firstVersion, 'restore to editor');
 await check(() => $('backup-status').classList.contains('pending'), 'pause writeback');
 edit('恢复后继续编辑');
 await wait(1650);

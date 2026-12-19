@@ -12,6 +12,7 @@ final class VersionStore {
     private let now: () -> Date
     private var db: OpaquePointer?
     private let fields = "id, createdAt, kind, name, note, bytes"
+    private let newest = "createdAt DESC, rowid DESC"
 
     init(root: URL, now: @escaping () -> Date = Date.init) {
         self.root = root
@@ -28,9 +29,9 @@ final class VersionStore {
         if op == "documents" {
             let scope = payload["preserveLegacySSH"] as? Bool == true ? "substr(doc, 1, 4) <> 'ssh:'" : "1"
             let documents = try query("""
-                SELECT doc AS key, title, createdAt FROM versions
-                WHERE \(scope) AND rowid IN (SELECT MAX(rowid) FROM versions GROUP BY doc)
-                ORDER BY rowid DESC
+                SELECT doc AS key, title, createdAt FROM versions AS v
+                WHERE \(scope) AND rowid=(SELECT rowid FROM versions WHERE doc=v.doc ORDER BY \(newest) LIMIT 1)
+                ORDER BY \(newest)
                 """)
             return ["documents": documents]
         }
@@ -39,7 +40,7 @@ final class VersionStore {
         case "create":
             return try create(key, payload)
         case "list":
-            return ["versions": try query("SELECT \(fields) FROM versions WHERE doc=? ORDER BY rowid DESC", [key])]
+            return ["versions": try query("SELECT \(fields) FROM versions WHERE doc=? ORDER BY \(newest)", [key])]
         case "read":
             guard let id = payload["id"] as? String,
                   var row = try query("SELECT \(fields), digest FROM versions WHERE doc=? AND id=?", [key, id]).first,
@@ -64,7 +65,7 @@ final class VersionStore {
         let data = Data(content.utf8)
         let digest = Self.hash(data)
         let url = try snapshotURL(digest)
-        let timestamp = Int64(now().timeIntervalSince1970 * 1000)
+        let currentTime = Int64(now().timeIntervalSince1970 * 1000)
         let title = payload["title"] as? String ?? key
         var removed = Set<String>()
         try query("BEGIN IMMEDIATE")
@@ -74,22 +75,30 @@ final class VersionStore {
             let name = payload["name"] as? String ?? ""
             let protective = kind == "manual" && payload["beforeOrganize"] as? Bool == true
             let matching = protective ? "AND kind='manual' AND name=? AND digest=?" : ""
-            if (kind == "auto" || kind == "initial" || protective),
-               var latest = try query("SELECT \(fields), digest FROM versions WHERE doc=? \(matching) ORDER BY rowid DESC LIMIT 1",
-                                      protective ? [key, name, digest] : [key]).first,
-               latest.removeValue(forKey: "digest") as? String == digest {
+            let latest = try query("SELECT \(fields), digest FROM versions WHERE doc=? \(matching) ORDER BY \(newest) LIMIT 1",
+                                   protective ? [key, name, digest] : [key]).first
+            let before = payload["before"] as? Int64
+            if payload["before"] != nil {
+                guard kind == "initial", let before, before > 0,
+                      let newestDate = latest?["createdAt"] as? Int64, before <= newestDate else { throw Failure.invalid }
+            }
+            if (kind == "auto" || kind == "initial" || protective), var latest,
+               latest.removeValue(forKey: "digest") as? String == digest,
+               // A new editing session needs its own retention period. Manual copies never expire.
+               kind != "initial" || latest["kind"] as? String == "manual" {
                 version = latest
                 skipped = true
             } else {
                 let id = UUID().uuidString
                 let note = payload["note"] as? String ?? ""
+                let timestamp = before.map { $0 - 1 } ?? currentTime
                 try query("""
                     INSERT INTO versions(id, doc, title, createdAt, kind, name, note, digest, bytes)
                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, [id, key, title, String(timestamp), kind, name, note, digest, String(data.count)])
                 version = ["id": id, "createdAt": timestamp, "kind": kind, "name": name, "note": note, "bytes": data.count]
                 skipped = false
-                removed = try prune(key, keeping: digest, timestamp: timestamp, limits: payload["limits"] as? Row ?? [:],
+                removed = try prune(key, keeping: digest, timestamp: currentTime, before: before, limits: payload["limits"] as? Row ?? [:],
                                     preserveSSH: payload["preserveLegacySSH"] as? Bool == true)
             }
             // Write before committing the index. Even a duplicate can repair a missing blob.
@@ -106,7 +115,7 @@ final class VersionStore {
         }
     }
 
-    private func prune(_ key: String, keeping: String, timestamp: Int64, limits: Row, preserveSSH: Bool) throws -> Set<String> {
+    private func prune(_ key: String, keeping: String, timestamp: Int64, before: Int64?, limits: Row, preserveSSH: Bool) throws -> Set<String> {
         func limit(_ field: String, _ fallback: Int) -> Int64 {
             guard let n = limits[field] as? Int, n > 0 && n <= 1_000_000 else { return Int64(fallback) }
             return Int64(n)
@@ -120,10 +129,13 @@ final class VersionStore {
                 (kind IN ('initial', 'auto') AND createdAt < ?) OR
                 (kind IN ('beforeRestore', 'restore', 'beforeOverwrite', 'beforeReload') AND createdAt < ?) OR
                 rowid IN (SELECT rowid FROM versions WHERE doc=? AND kind IN ('initial', 'auto')
-                          ORDER BY rowid DESC LIMIT -1 OFFSET ?))
-            RETURNING digest
+                          ORDER BY \(newest) LIMIT -1 OFFSET ?))
+            RETURNING digest, createdAt
             """, [String(timestamp - days * 86_400_000), String(timestamp - max(days, 30) * 86_400_000),
                   key, String(limit("count", 100))])
+        if let before, expired.contains(where: { ($0["createdAt"] as? Int64 ?? 0) >= before - 1 }) {
+            throw Failure.retention
+        }
         var removed = Set(expired.compactMap { $0["digest"] as? String })
         // Count shared bytes once. Only load eviction candidates if the quota is exceeded.
         let usage = try query("SELECT SUM(bytes) AS size FROM (SELECT MAX(bytes) AS bytes FROM versions WHERE \(scope) GROUP BY digest)")
@@ -131,11 +143,12 @@ final class VersionStore {
         if size <= maxBytes { return removed }
         // A single protected reference protects the entire file.
         let files = try query("""
-            SELECT digest, MAX(bytes) AS bytes FROM versions WHERE \(scope) AND digest<>?
-            GROUP BY digest HAVING MAX(kind NOT IN ('initial','auto'))=0 ORDER BY MAX(rowid)
+            SELECT digest, MAX(bytes) AS bytes, MAX(createdAt) AS newest FROM versions WHERE \(scope) AND digest<>?
+            GROUP BY digest HAVING MAX(kind NOT IN ('initial','auto'))=0 ORDER BY newest, MAX(rowid)
             """, [keeping])
         for file in files {
             if size <= maxBytes { break }
+            if let before, (file["newest"] as? Int64 ?? 0) >= before { throw Failure.full }
             guard let digest = file["digest"] as? String else { throw Failure.corrupt }
             try query("DELETE FROM versions WHERE \(scope) AND digest=?", [digest])
             size -= file["bytes"] as? Int64 ?? 0
@@ -233,13 +246,14 @@ final class VersionStore {
     }
 
     private enum Failure: LocalizedError {
-        case invalid, missing, corrupt, full
+        case invalid, missing, corrupt, full, retention
         var errorDescription: String? {
             switch self {
             case .invalid: return "备份参数不完整"
             case .missing: return "未找到此文档的历史版本"
             case .corrupt: return "备份内容校验失败，无法恢复"
             case .full: return "备份空间不足，请提高备份空间上限"
+            case .retention: return "无法补存编辑前的版本，请提高备份数量或延长保留期限"
             }
         }
     }

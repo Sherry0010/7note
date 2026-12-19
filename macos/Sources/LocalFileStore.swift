@@ -94,6 +94,7 @@ enum LocalFileStore {
     // All WebBridge instances share one writer. File coordination also protects
     // against other macOS applications that participate in coordinated writes.
     static let queue = DispatchQueue(label: "7note.localFiles", qos: .userInitiated)
+    private static let utf8BOM = Data([0xef, 0xbb, 0xbf])
 
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -105,7 +106,7 @@ enum LocalFileStore {
         guard let text = String(data: bytes, encoding: .utf8) else {
             throw LocalFileError("无法读取 UTF-8 文档", url)
         }
-        return ["filePath": url.path, "title": url.lastPathComponent, "content": text,
+        return ["filePath": url.path, "title": url.lastPathComponent, "content": text, "utf8BOM": bytes.starts(with: utf8BOM),
                 "revision": digest(bytes), "fileIdentity": stamp.identity]
     }
 
@@ -137,6 +138,7 @@ enum LocalFileStore {
         let selectingTarget = selectedInPanel || request["isSaveAsTarget"] as? Bool == true
         let expected = selectedInPanel ? "missing" : request["expectedRevision"] as? String
         let expectedID = selectedInPanel ? nil : request["fileIdentity"] as? String
+        var preserveBOM = false
         // Require a new check after preparing any resources. A user-confirmed
         // overwrite only authorizes the exact revision they saw.
         func check() throws -> Row? {
@@ -160,6 +162,7 @@ enum LocalFileStore {
                 return disk
             }
             guard access(url.path, W_OK) == 0 else { throw LocalFileStamp.posixError(url) }
+            preserveBOM = disk["utf8BOM"] as? Bool == true
             return nil
         }
         if let conflict = try check() { return conflict }
@@ -167,9 +170,14 @@ enum LocalFileStore {
         var committed = false
         defer { if !committed { assets.rollback() } }
         let text = try assets.prepare(content)
-        let bytes = Data(text.utf8)
+        var bytes = Data(text.utf8)
+        if preserveBOM && !bytes.starts(with: utf8BOM) { bytes.insert(contentsOf: utf8BOM, at: 0) }
         let staging = url.deletingLastPathComponent().appendingPathComponent(".7note-\(UUID().uuidString)")
         let staged = try LocalFileStamp.create(bytes, at: staging)
+        func isStagedWrite(_ path: URL) -> Bool {
+            guard let current = try? LocalFileStamp.at(path), current.identity == staged.identity else { return false }
+            return (try? current.read(path)) == bytes
+        }
         defer {
             if !committed, (try? LocalFileStamp.at(staging))?.identity == staged.identity { unlink(staging.path) }
         }
@@ -200,9 +208,9 @@ enum LocalFileStore {
             let old = try? read(staging)
             guard let old, old["revision"] as? String == expected,
                   expectedID == nil || old["fileIdentity"] as? String == expectedID else {
-                if let current = try? LocalFileStamp.at(url), current.identity == staged.identity,
-                   (try? current.read(url)) == bytes,
-                   renamex_np(staging.path, url.path, UInt32(RENAME_SWAP)) == 0 {
+                // Another writer can change the same inode between our check and the rollback.
+                if isStagedWrite(url), renamex_np(staging.path, url.path, UInt32(RENAME_SWAP)) == 0,
+                   isStagedWrite(staging) {
                     committed = false
                     if let conflict = try check() { return conflict }
                     throw LocalFileError("提交期间文档已变化，请重试", url)
@@ -210,10 +218,9 @@ enum LocalFileStore {
                 throw LocalFileError("提交期间文档已变化，另一份文件保留在", staging)
             }
         } else {
-            // Some removable/network volumes don't support RENAME_SWAP.
+            // A plain rename could silently overwrite a concurrent edit or recreate a moved file.
             guard errno == ENOTSUP || errno == EINVAL else { throw LocalFileStamp.posixError(url) }
-            if let conflict = try check() { return conflict }
-            guard rename(staging.path, url.path) == 0 else { throw LocalFileStamp.posixError(url) }
+            throw LocalFileError("此位置不支持安全替换，原文件未覆盖，请另存为新文件", url)
         }
         committed = true // A later failure must never remove referenced images.
         guard var saved = try? read(url), saved["revision"] as? String == digest(bytes) else {

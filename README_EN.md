@@ -33,7 +33,17 @@ Edit local notes and SSH files, preview equations, revisit earlier versions and 
 
 </div>
 
-## What's new in v1.1.2
+## About v1.1.3
+
+Version 1.1.3 improves Markdown preservation, equation editing, repeated saves and SSH writes. The rendered editor preserves comments, footnotes and YAML when it can isolate the change. If it cannot, it blocks the edit and offers to switch to Source mode. See the [release page](https://github.com/Sherry0010/7note/releases/latest) for the latest published build.
+
+If a row has more cells than its header, the editor offers to show the complete table in Source mode. Editing other paragraphs preserves those cells. Escape a pipe inside a cell as `\|`, for example `$P(A\|B)$`.
+
+If rendering pasted Markdown would alter comments, footnotes or YAML, 7note switches to Source mode to preserve the original text. Press `⌘Z` to undo the paste. In Source mode, task lists and tables use the current selection.
+
+When you paste rich text with image files, 7note keeps the text and images in order. If the files cannot be matched to the image positions, it leaves your selection untouched and asks you to paste them separately. Switching tabs or views during a resize cancels the drag.
+
+The status bar shows whether the draft has been saved locally for recovery. 7note retries failed saves automatically. Use `⌘S` to save important drafts as files. If 7note cannot read the SSH host list, it leaves the original configuration in place. Check the contents and permissions of `ssh_hosts.json`.
 
 - **One installation.** 7note keeps its app identifier and user data. Builds and rollback copies are less likely to appear as duplicate apps. Existing copies are left in place.
 - **In-app updates.** Check for updates even with no open window. If the feed fails, 7note can use the GitHub release asset's SHA-256 digest. Retry failed updates from the same panel. See the [changelog](CHANGELOG.md).
@@ -57,6 +67,7 @@ Adjust the defaults in **Settings → Backups**.
 
 - Each changed document has its own five-minute timer, including drafts and SSH files. By default, closing a tab backs up pending changes even if you choose Don’t Save. Backups leave the original file untouched.
 - Automatic versions expire after 30 days by default, with up to 100 per document and a default storage limit of 2 GB. Manual versions are retained indefinitely.
+- The first edit of an existing file normally backs up the original. If that local snapshot fails, 7note retries on save or during a later backup. If SSH retention limits prevent a retry, keep the window open, check the limits and confirm the version you need is readable in History.
 - Local Markdown snapshots and their SQLite index are in `~/Library/Application Support/7note/Backups/`.
 - SSH versions default to `~/Desktop/CODEX/7note/backup/` on the host. Use a private folder and keep it out of Git. Switch back to a previous folder to see its history. 7note leaves earlier SSH snapshots on the Mac and no longer migrates them to the server.
 - **Snapshots include Markdown text and image references only.** Embedded image data becomes a placeholder. Keep image files separately and replace embedded images in SSH notes with links.
@@ -64,6 +75,7 @@ Adjust the defaults in **Settings → Backups**.
 ## Saving, closing and external changes
 
 - **Save** updates Markdown in place. Newly pasted or dropped images go into a sibling `name.assets/` folder on save. Existing image links, embedded images and code samples stay as they are. Insert images outside code blocks. You can keep typing while images load. They appear in paste order. A failed import stops any save, export or close operation waiting for it.
+- **Safe replacement** requires atomic file exchange. On a removable or network volume without this feature, use Save As with a new filename. If a conflict message gives a recovery path, review both files.
 - **Save As** writes only the `.md` file. Relative links may break after a folder change. Use **File → Organize Images…** or right-click a local tab to review source and destination folders, image counts and missing files. Choosing a source folder overrides earlier locations for all relative image links. Copy is the default. Before moving, check the list of original files. If the sources change, review the preview again. Moving originals can break shared links in other documents and older versions. After saving, 7note checks image references in the text and task lists before removing unchanged originals.
 - **Close and quit** check for unsaved edits, pending images and unconfirmed restores. Backups never dismiss this prompt. Quitting groups changes across windows into one decision. Failed saves leave the tabs open. If quitting is interrupted after you choose Don’t Save, automatic writes for the discarded edits stay paused until you edit the note again. Discarded drafts stay closed on restart.
 - **Auto-reload when there are no unsaved changes** is shared by local and SSH notes and defaults to off. Background tabs wait until selected. Conflicting changes suspend automatic writes for the affected note. Saving always checks for external changes, even with monitoring off. After moving a file in Finder, reopen it at its new location to continue editing. Opening a symlink asks for confirmation before opening its target.
@@ -71,6 +83,8 @@ Adjust the defaults in **Settings → Backups**.
 ## Remote SSH editing
 
 Choose **Remote SSH** in the sidebar. 7note reads `~/.ssh/config` and supports key authentication and `ProxyJump`. You can also add hosts and save passwords in macOS Keychain. OpenSSH `ControlMaster` reuses connections. The server needs Python 3, a POSIX filesystem and file locking. No background service is required.
+
+Saving an existing file also requires Python’s `ctypes` module and atomic file exchange on both the host and the target filesystem (`renameat2` on Linux or `renamex_np` on macOS). If unavailable, 7note stops the write. If it cannot verify the result, save your edits separately and check both the original path and the recovery file named in the warning.
 
 - **External changes.** By default, 7note checks the active tab every two seconds and background tabs every five seconds. An orange ↻ indicates a server change. A red ⚠ means both sides changed. By default 7note asks before reloading the active tab. Click the marker to reopen the prompt.
 - **Server identity** includes the effective destination, port, account and host key verified by OpenSSH. When the identity changes or cannot be confirmed, the old tab keeps its text and suspends remote operations. Open the new destination separately in the sidebar. If the first connection requires host key confirmation, verify the fingerprint and confirm the host in Terminal before reconnecting in 7note. Passwords and pinned folders previously stored by alias alone may need to be entered or pinned again.
@@ -84,7 +98,7 @@ Choose **Remote SSH** in the sidebar. 7note reads `~/.ssh/config` and supports k
 
 ## Writing and export
 
-- **Markdown and equations.** Switch between rendered and source views. Fold H1–H5 sections, copy formatting, highlight text and track tasks. Offline KaTeX renders inline `$...$` and display `$$...$$` equations in pasted Markdown.
+- **Markdown and equations.** Switch between rendered and source views. Fold H1–H5 sections, copy formatting, highlight text and track tasks. Use `H<sub>2</sub>O` and `10<sup>6</sup>` for subscripts and superscripts. Offline KaTeX renders inline `$...$` equations and multiline `$$...$$` blocks.
 - **Multiple windows.** Reorder tabs or drag one out to create a new window. Choose from six themes, switch to Focus Mode and change the interface language between English and Chinese.
 - **Sharing local files.** Include the referenced images with your Markdown and preserve the relative folder structure. 7note can copy scattered images into one folder with Organize Images.
 - **Word and PDF.** Keep headings, lists, images and equations. The native Swift `.docx` exporter supports editable OMML equations, optional first-line indentation and black body text. Export a paginated A4 PDF for printing. If an image is missing, damaged or unsupported, the export stops, lists the affected images and keeps the existing file. The export stops if another export is using the destination, the file has changed, or the target is a symbolic link or has multiple hard links. For Word, save web images locally and update their links first.

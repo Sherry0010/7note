@@ -2,8 +2,6 @@ import type { ThemeAppearance, ThemeId } from './types';
 
 export interface ThemeDef {
   id: ThemeId;
-  name: string;
-  subtitle: string;
   appearance: ThemeAppearance;
   pairId: ThemeId;
   chromeHex: string;
@@ -15,8 +13,6 @@ export interface ThemeDef {
 export const THEMES: ThemeDef[] = [
   {
     id: 'editorial-light',
-    name: '纸墨梅',
-    subtitle: '品牌浅色',
     appearance: 'light',
     pairId: 'editorial-dark',
     chromeHex: '#F3EFEA',
@@ -26,8 +22,6 @@ export const THEMES: ThemeDef[] = [
   },
   {
     id: 'light',
-    name: '晴空蓝',
-    subtitle: '经典浅色',
     appearance: 'light',
     pairId: 'dark',
     chromeHex: '#F0F4F9',
@@ -37,8 +31,6 @@ export const THEMES: ThemeDef[] = [
   },
   {
     id: 'sage-light',
-    name: '雾林绿',
-    subtitle: '护眼浅色',
     appearance: 'light',
     pairId: 'nord-dark',
     chromeHex: '#EEF3EE',
@@ -48,8 +40,6 @@ export const THEMES: ThemeDef[] = [
   },
   {
     id: 'editorial-dark',
-    name: '墨韵梅',
-    subtitle: '品牌深色',
     appearance: 'dark',
     pairId: 'editorial-light',
     chromeHex: '#1A171E',
@@ -59,8 +49,6 @@ export const THEMES: ThemeDef[] = [
   },
   {
     id: 'dark',
-    name: '星夜黑',
-    subtitle: '经典深色',
     appearance: 'dark',
     pairId: 'light',
     chromeHex: '#1E1F20',
@@ -70,8 +58,6 @@ export const THEMES: ThemeDef[] = [
   },
   {
     id: 'nord-dark',
-    name: '深海蓝',
-    subtitle: '静谧深色',
     appearance: 'dark',
     pairId: 'sage-light',
     chromeHex: '#1E2430',

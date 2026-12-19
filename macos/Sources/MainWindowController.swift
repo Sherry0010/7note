@@ -53,7 +53,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private(set) var isWebReady = false
     var isClosing = false
     private var pendingURLs: [URL] = []
-    private var pendingUpdateCheck = false
+    private var pendingCommands: [String] = []
 
     init(
         windowId: String = "win_\(UUID().uuidString.prefix(8))",
@@ -150,9 +150,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    func checkUpdates() {
-        pendingUpdateCheck = !isWebReady
-        if isWebReady { bridge.sendCommand(type: "checkUpdates") }
+    func sendWhenReady(_ command: String) {
+        if isWebReady { bridge.sendCommand(type: command) }
+        else if command == "newTab" || !pendingCommands.contains(command) { pendingCommands.append(command) }
     }
 
     private func handleWebReady() {
@@ -163,7 +163,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             pendingURLs.removeAll()
             openFiles(queued)
         }
-        if pendingUpdateCheck { checkUpdates() }
+        for command in pendingCommands { bridge.sendCommand(type: command) }
+        pendingCommands.removeAll()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {

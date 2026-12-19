@@ -354,7 +354,7 @@
     </div>
   </div>
   <!-- Settings Center Modal (⌘,) -->
-  <div id="settings-overlay" class="settings-overlay hidden" role="dialog" aria-modal="true" aria-label="设置">
+  <dialog id="settings-overlay" class="settings-overlay" aria-label="设置">
     <div class="settings-modal">
       <aside class="settings-nav">
         <div class="settings-nav-title" data-i18n="settings.title">设置</div>
@@ -643,7 +643,7 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Floating SSH Host Picker Popover -->
   <div id="ssh-host-popover" class="ssh-host-popover hidden" role="dialog" aria-label="SSH 服务器">
@@ -655,8 +655,30 @@
     <button id="btn-ssh-pop-add" class="ssh-pop-add-btn" type="button" data-i18n="ssh.addHost">+ 添加 SSH 主机</button>
   </div>
 
+  <dialog id="ssh-new-dialog" aria-labelledby="ssh-new-title">
+    <form>
+      <div class="ssh-modal-header">
+        <h3 id="ssh-new-title" class="ssh-modal-title" data-i18n="ssh.newFilePrompt">新建远程 Markdown 文件</h3>
+      </div>
+      <fieldset class="ssh-form">
+        <div class="ssh-pw-desc" id="ssh-new-location"></div>
+        <div class="ssh-form-card">
+          <label class="ssh-row-field">
+            <span class="ssh-row-label" data-i18n="ssh.fileName">文件名</span>
+            <input id="ssh-new-name" type="text" value="untitled.md" autocomplete="off" spellcheck="false" required autofocus />
+          </label>
+        </div>
+        <div id="ssh-new-error" role="alert"></div>
+        <div class="ssh-modal-actions">
+          <button id="ssh-new-cancel" class="pill-btn" type="button" data-i18n="ssh.cancel">取消</button>
+          <button class="pill-btn primary" type="submit" data-i18n="ssh.create">创建</button>
+        </div>
+      </fieldset>
+    </form>
+  </dialog>
+
   <!-- Add SSH Host / Password Auth Modal -->
-  <div id="ssh-modal-overlay" class="settings-overlay hidden" role="dialog" aria-modal="true">
+  <dialog id="ssh-modal-overlay" class="settings-overlay" aria-labelledby="ssh-modal-title">
     <div class="ssh-modal">
       <div class="ssh-modal-header">
         <div class="ssh-modal-title-group">
@@ -746,10 +768,10 @@
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
   <!-- Auto-Update Modal -->
-  <div id="update-modal-overlay" class="settings-overlay hidden" role="dialog" aria-modal="true">
+  <dialog id="update-modal-overlay" class="settings-overlay" aria-labelledby="update-modal-title">
     <div class="ssh-modal update-modal">
       <div class="ssh-modal-header">
         <div class="ssh-modal-title-group">
@@ -760,7 +782,7 @@
               <line x1="12" y1="15" x2="12" y2="3" />
             </svg>
           </span>
-          <h3 class="ssh-modal-title" data-i18n="update.title">发现新版本</h3>
+          <h3 id="update-modal-title" class="ssh-modal-title" data-i18n="update.title">发现新版本</h3>
         </div>
         <button id="btn-update-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -787,7 +809,7 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Tab Drag Tear-Off Ghost Pill -->
   <div id="tab-drag-ghost" class="tab-drag-ghost hidden" aria-hidden="true">

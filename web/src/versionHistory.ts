@@ -30,7 +30,7 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', class
 // Build inert nodes only. Raw HTML, links and image URLs must never load resources.
 const previewTags: Record<string, keyof HTMLElementTagNameMap> = {
   paragraph: 'p', strong: 'strong', em: 'em', del: 's', blockquote: 'blockquote',
-  textColor: 'span', textHighlight: 'mark', link: 'a',
+  textColor: 'span', textHighlight: 'mark', link: 'a', underline: 'u', sub: 'sub', sup: 'sup',
 };
 const headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const;
 
@@ -72,8 +72,10 @@ function renderTokens(parent: HTMLElement, tokens: MarkdownToken[], imageLabel: 
         add('div', 'tableWrapper').append(table);
         for (const [i, row] of [token.header, ...token.rows].entries()) {
           const tr = element('tr');
-          for (const cell of row) {
+          for (const [column, cell] of row.entries()) {
             const td = element(i ? 'td' : 'th');
+            const align = token.align?.[column] ?? cell.align;
+            if (align === 'left' || align === 'center' || align === 'right') td.style.textAlign = align;
             renderTokens(td, cell.tokens, imageLabel);
             tr.append(td);
           }

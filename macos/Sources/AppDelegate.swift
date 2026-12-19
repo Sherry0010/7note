@@ -1,5 +1,4 @@
 import Cocoa
-import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowControllers: [MainWindowController] = []
@@ -102,21 +101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingLaunchURLs.append(contentsOf: urls)
             return
         }
-        let controller = activeController ?? createWindow(windowId: SessionStore.shared.savedWindowIds().first ?? "main",
-                                                           autosaveFrame: true)
-        controller.showWindow(nil)
+        let controller = showEditor()
         NSApp.activate(ignoringOtherApps: true)
         controller.openFiles(urls)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag, launched, !closeInProgress, !isTerminating {
-            if let existing = windowControllers.first {
-                existing.showWindow(nil)
-            } else {
-                let savedIds = SessionStore.shared.savedWindowIds()
-                _ = createWindow(windowId: savedIds.first ?? "main", autosaveFrame: true)
-            }
+            _ = showEditor()
         }
         return true
     }
@@ -126,6 +118,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Window Creation & Multi-Window Coordination
+
+    private var reopenId: String { SessionStore.shared.savedWindowIds().first ?? "main" }
+
+    private func showEditor() -> MainWindowController {
+        let controller = activeController ?? createWindow(windowId: reopenId, autosaveFrame: true)
+        controller.showWindow(nil)
+        return controller
+    }
 
     @discardableResult
     private func createWindow(
@@ -200,10 +200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openFreshWindow() {
-        guard !closeInProgress, !isTerminating else { return }
+        guard launched, !closeInProgress, !isTerminating else { return }
+        // The last closed window owns a reusable session slot until the app quits.
+        let first = windowControllers.isEmpty
         let frame = cascadedFrame(from: activeController?.window?.frame)
         let override: [String: Any] = ["freshWindow": true]
-        _ = createWindow(initialFrame: frame, autosaveFrame: false, initialSessionOverride: override)
+        _ = createWindow(windowId: first ? reopenId : nil, initialFrame: frame,
+                         autosaveFrame: first, initialSessionOverride: override)
     }
 
     private func openDetachedTabWindow(from source: String, payload: [String: Any]) -> Bool {
@@ -386,46 +389,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.orderFrontStandardAboutPanel(options: [.version: ""])
     }
 
-    @objc private func cmdOpenSettings() {
-        activeController?.bridge.sendCommand(type: "openSettings")
-    }
-
-    @objc private func cmdCheckUpdates() {
+    private func editorCommand(_ command: String) {
         guard launched, !closeInProgress, !isTerminating else { NSSound.beep(); return }
-        let controller = activeController ?? createWindow(windowId: SessionStore.shared.savedWindowIds().first ?? "main",
-                                                          autosaveFrame: true)
-        controller.showWindow(nil)
-        controller.checkUpdates()
+        showEditor().sendWhenReady(command)
     }
 
+    @objc private func cmdOpenSettings() { editorCommand("openSettings") }
+    @objc private func cmdCheckUpdates() { editorCommand("checkUpdates") }
     @objc private func cmdSetDefaultMarkdownApp() {
-        let mdType = UTType("net.daringfireball.markdown") ?? UTType(filenameExtension: "md")
-        guard let type = mdType else { return }
-        NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpen: type) { error in
-            DispatchQueue.main.async {
-                let alert = NSAlert()
-                if let error = error {
-                    alert.messageText = "设置失败"
-                    alert.informativeText = error.localizedDescription
-                    alert.alertStyle = .warning
-                } else {
-                    alert.messageText = "已将 7note 设为默认 Markdown 编辑器"
-                    alert.informativeText = "之后在访达、微信等应用里打开 .md 文件都会默认使用 7note。"
-                    alert.alertStyle = .informational
-                }
-                alert.addButton(withTitle: "好")
-                if let win = self.activeController?.window {
-                    alert.beginSheetModal(for: win)
-                } else {
-                    alert.runModal()
-                }
+        WebBridge.setAsDefaultMarkdownApp { error in
+            let alert = NSAlert()
+            alert.messageText = error == nil ? "已将 7note 设为默认 Markdown 编辑器" : "设置失败"
+            alert.informativeText = error ?? "之后在访达、微信等应用里打开 .md 文件都会默认使用 7note。"
+            alert.alertStyle = error == nil ? .informational : .warning
+            alert.addButton(withTitle: "好")
+            if let win = self.activeController?.window {
+                alert.beginSheetModal(for: win)
+            } else {
+                alert.runModal()
             }
         }
     }
 
-    @objc private func cmdNewTab() { activeController?.bridge.sendCommand(type: "newTab") }
+    @objc private func cmdNewTab() { editorCommand("newTab") }
     @objc private func cmdNewWindow() { openFreshWindow() }
-    @objc private func cmdOpenFile() { activeController?.bridge.sendCommand(type: "openFile") }
+    @objc private func cmdOpenFile() { editorCommand("openFile") }
     @objc private func cmdSave() { activeController?.bridge.sendCommand(type: "save") }
     @objc private func cmdSaveAs() { activeController?.bridge.sendCommand(type: "saveAs") }
     @objc private func cmdOrganizeImages() { activeController?.bridge.sendCommand(type: "organizeImages") }

@@ -71,6 +71,9 @@ struct SSHIdentityTests {
                 print('7note-ok',end='')
             else:
                 body = json.load(sys.stdin)
+                if body.get('op') == 'list':
+                    assert Path(body['path']).name == 'listing' or Path(body['path']).parent.name == 'listing'
+                    sys.exit(subprocess.run(['/bin/sh', '-c', args[-1]], input=json.dumps(body).encode()).returncode)
                 with (root/'requests').open('a') as out:
                     out.write(target + '\n')
                 if body.get('path') == '/delayed.md':
@@ -108,26 +111,48 @@ struct SSHIdentityTests {
         check(SSHEndpoint(configuration: "host lab\nport 22") == nil, "cannot identify incomplete target")
 
         let bookmarks = root.appendingPathComponent("ssh_hosts.json")
+        check(ssh.listHosts()?.count == 1, "a missing profile store does not block SSH config hosts")
         try #"{"customHosts":[],"overrides":{"cfg_lab":{"defaultPath":"/old","pinnedDirs":["/old"]}}}"#
             .write(to: bookmarks, atomically: true, encoding: .utf8)
         try target("final")
         let a = connect()
         check(a.identity == endpoint.identity(fingerprint: keyA), "bind final server, not proxy")
         check(ssh.health(hostId: profile)["connectionId"] as? String == a.channel, "health returns active handle")
-        check(ssh.listHosts().first?["identity"] as? String == a.identity, "host list carries stable identity")
-        check(ssh.listHosts().first?["pinnedDirs"] as? [String] == ["~"], "alias-only bookmarks stay hidden")
+        check(ssh.listHosts()?.first?["identity"] as? String == a.identity, "host list carries stable identity")
+        check(ssh.listHosts()?.first?["hasKeychainPassword"] == nil, "listing does not request password state")
+        let listing = root.appendingPathComponent("listing")
+        try fm.createDirectory(at: listing.appendingPathComponent("notes"), withIntermediateDirectories: true)
+        try Data().write(to: listing.appendingPathComponent("hello world.md"))
+        try Data().write(to: listing.appendingPathComponent("ignored.txt"))
+        let entries = ssh.listDirectory(hostId: a.channel, remotePath: listing.path)["entries"] as? [[String: Any]]
+        check(entries?.compactMap { $0["name"] as? String } == ["notes", "hello world.md"] &&
+              entries?.compactMap { $0["isDir"] as? Bool } == [true, false] &&
+              entries?.allSatisfy { $0["mtime"] == nil } == true, "list directories and Markdown without per-file stat")
+        let tabbed = listing.appendingPathComponent("set\tv2")
+        try fm.createDirectory(at: tabbed, withIntermediateDirectories: false)
+        let unusual = tabbed.appendingPathComponent("a\tb.md")
+        try Data().write(to: unusual)
+        let result = ssh.listDirectory(hostId: a.channel, remotePath: tabbed.path)
+        check(result["path"] as? String == tabbed.path &&
+              (result["entries"] as? [[String: Any]])?.first?["path"] as? String == unusual.path,
+              "preserve directory and filename delimiters over the JSON bridge")
+        check(ssh.listDirectory(hostId: a.channel, remotePath: listing.appendingPathComponent("missing").path)["ok"] as? Bool == false,
+              "no listing on directory errors")
+        check(ssh.createRemoteFile(hostId: a.channel, dirPath: "", fileName: "note")["ok"] as? Bool == false,
+              "no create without an absolute directory")
+        check(ssh.listHosts()?.first?["pinnedDirs"] as? [String] == ["~"], "alias-only bookmarks stay hidden")
         check(ssh.togglePinnedDir(hostId: profile, dirPath: "/private") == nil, "pins require a live connection")
         check(ssh.togglePinnedDir(hostId: a.channel, dirPath: "/private") == ["~","/private"], "bind pin to identity")
         check(connect().channel == a.channel, "reuse same active master")
         check(ssh.readRemoteFile(hostId: profile, remotePath: "/same.md")["ok"] as? Bool == false, "aliases cannot read")
         check(ssh.readRemoteFile(hostId: a.channel, remotePath: "/same.md")["target"] as? String == "final", "routed read")
         ssh.disconnect(hostId: profile)
-        check(ssh.listHosts().first?["pinnedDirs"] as? [String] == [], "disconnected profile hides pins")
+        check(ssh.listHosts()?.first?["pinnedDirs"] as? [String] == [], "disconnected profile hides pins")
         check(ssh.connect(hostId: profile, automatic: true)["manualDisconnect"] as? Bool == true, "manual disconnect is sticky")
         let again = connect()
         check(again.identity == a.identity && again.channel != a.channel, "same target fresh master")
         check(!ssh.isCurrent(a.channel), "reconnect invalidates old capability")
-        check(ssh.listHosts().first?["pinnedDirs"] as? [String] == ["~","/private"], "same server restores pins")
+        check(ssh.listHosts()?.first?["pinnedDirs"] as? [String] == ["~","/private"], "same server restores pins")
 
         let delayed = DispatchGroup()
         delayed.enter()
@@ -142,7 +167,7 @@ struct SSHIdentityTests {
         }
         check(fm.fileExists(atPath: root.appendingPathComponent("ready").path), "old read is in flight")
         try target("other")
-        check(ssh.listHosts().first?["connected"] as? Bool == false, "stale host hidden before health check")
+        check(ssh.listHosts()?.first?["connected"] as? Bool == false, "stale host hidden before health check")
         let requests = root.appendingPathComponent("requests")
         let inFlight = try Data(contentsOf: requests)
         let edited = ssh.writeRemoteFile(hostId: again.channel, remotePath: "/same.md",
@@ -153,7 +178,7 @@ struct SSHIdentityTests {
         let other = connect()
         check(ssh.health(hostId: profile)["connectionId"] as? String == other.channel, "health reports the new master")
         check(other.identity != a.identity, "alias with different host and same key is independent")
-        check(ssh.listHosts().first?["pinnedDirs"] as? [String] == ["~"], "repointed alias has independent pins")
+        check(ssh.listHosts()?.first?["pinnedDirs"] as? [String] == ["~"], "repointed alias has independent pins")
         check(ssh.togglePinnedDir(hostId: again.channel, dirPath: "/another") == nil, "stale pin refused")
         check(ssh.togglePinnedDir(hostId: other.channel, dirPath: "/other") == ["~","/other"], "new host pins isolated")
         try Data().write(to: root.appendingPathComponent("release"))
@@ -185,7 +210,7 @@ struct SSHIdentityTests {
         ssh.disconnect(hostId: profile)
         try target("final", key:keyB)
         check(connect().identity != a.identity, "rotated key isolated")
-        check(ssh.listHosts().first?["pinnedDirs"] as? [String] == ["~"], "new key isolates pins")
+        check(ssh.listHosts()?.first?["pinnedDirs"] as? [String] == ["~"], "new key isolates pins")
         ssh.disconnect(hostId: profile)
         try target("final", key:"missing")
         check(ssh.connect(hostId: profile)["connected"] as? Bool == false, "missing fingerprint fails closed")
@@ -203,15 +228,33 @@ struct SSHIdentityTests {
               "explicit password scoped to final SSH handshake")
         check(fm.fileExists(atPath: root.appendingPathComponent("askpass-checked").path),
               "askpass refuses proxy, wrong key and wrong endpoint")
-        check(ssh.listHosts().first?["pinnedDirs"] as? [String] == ["~","/private"], "returning to first host restores its pins")
-        let custom = ssh.saveCustomHost(["hostName":"final", "user":"lab", "defaultPath":"/work"])
+        check(ssh.listHosts()?.first?["pinnedDirs"] as? [String] == ["~","/private"], "returning to first host restores its pins")
+        let custom = ssh.saveCustomHost(["hostName":"final", "user":"lab", "defaultPath":"/work"])!
+        let active = ssh.health(hostId: profile)["connectionId"] as! String
+        let original = try Data(contentsOf: bookmarks)
+        let malformed = Data("{".utf8)
+        try malformed.write(to: bookmarks)
+        check(ssh.listHosts() == nil && ssh.saveCustomHost(["hostName":"extra"]) == nil &&
+              !ssh.removeCustomHost(id:custom.id) && ssh.togglePinnedDir(hostId:active, dirPath:"/other") == nil,
+              "do not initialize over malformed profiles")
+        check(try Data(contentsOf:bookmarks) == malformed, "retain the original damaged store")
+        try original.write(to: bookmarks)
+        try fm.setAttributes([.posixPermissions:0o200], ofItemAtPath:bookmarks.path)
+        check(ssh.listHosts() == nil && ssh.saveCustomHost(["hostName":"extra"]) == nil, "unreadable profiles are not an empty store")
+        try fm.setAttributes([.posixPermissions:0o600], ofItemAtPath:bookmarks.path)
+        try fm.setAttributes([.posixPermissions:0o500], ofItemAtPath:root.path)
+        check(ssh.saveCustomHost(["hostName":"extra"]) == nil && !ssh.removeCustomHost(id:custom.id) &&
+              ssh.togglePinnedDir(hostId:active, dirPath:"/other") == nil, "failed writes do not acknowledge host or pin updates")
+        check(ssh.connect(hostId:custom.id)["connected"] as? Bool == false, "do not publish a channel with an uncommitted default")
+        try fm.setAttributes([.posixPermissions:0o700], ofItemAtPath:root.path)
+        check(try Data(contentsOf:bookmarks) == original, "failed updates preserve profiles and pins")
         check(ssh.connect(hostId: custom.id)["connected"] as? Bool == true &&
-              ssh.listHosts().last?["defaultPath"] as? String == "/work", "custom default bound after handshake")
+              ssh.listHosts()?.last?["defaultPath"] as? String == "/work", "custom default bound after handshake")
         ssh.disconnect(hostId: custom.id)
         try target("other")
         check(ssh.connect(hostId: custom.id)["connected"] as? Bool == true &&
-              ssh.listHosts().last?["defaultPath"] as? String == "~" &&
-              ssh.listHosts().last?["pinnedDirs"] as? [String] == ["~"], "custom defaults isolated on identity change")
+              ssh.listHosts()?.last?["defaultPath"] as? String == "~" &&
+              ssh.listHosts()?.last?["pinnedDirs"] as? [String] == ["~"], "custom defaults isolated on identity change")
         let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: bookmarks)) as? [String: Any]
         let overrides = stored?["overrides"] as? [String: [String: Any]]
         check(overrides?[profile]?["pinnedDirs"] as? [String] == ["/old"], "legacy bookmarks retained")

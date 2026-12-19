@@ -3,6 +3,11 @@ import { extractAbsorbedBlankLines, MarkdownManager } from '@tiptap/markdown';
 
 export const markdown = new MarkdownManager().instance;
 
+// Textareas and the rendered editor both expose LF even for Windows documents.
+export function preserveLineEndings(text: string, original: string): string {
+  return original.includes('\r\n') && !/(^|[^\r])\n/.test(original) ? text.replace(/\r?\n/g, '\r\n') : text;
+}
+
 // Marked absorbs some trailing whitespace into headings and other blocks.
 // Use the same token boundaries as Tiptap's Markdown parser.
 export function documentTokens(text: string): MarkdownToken[] {

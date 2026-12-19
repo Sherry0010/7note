@@ -1,5 +1,6 @@
 import { isNativeApp, nativeBridge } from './bridge';
 import { readBlankParagraphs } from './blankParagraphs';
+import { imageReferences } from './imageReferences';
 import type { NoteTab, RemoteFileRef } from './types';
 
 export interface Version {
@@ -30,14 +31,26 @@ export function documentKey(tab: NoteTab): string {
 }
 
 // Keep Markdown paths intact. Clipboard images contain their pixels in the URL.
-export function snapshotText(markdown: string): string {
-  return markdown.replace(/data:image\/[\w.+-]+(?:;[\w.+-]+=[^;,\s]+)*(?:;base64)?,[^\s"'<>)\]]*/gi,
-    'about:blank#image-not-backed-up');
+export function snapshotText(markdown: string): string | undefined {
+  if (!/data:image\/|<img\b/i.test(markdown)) return markdown;
+  const placeholder = 'about:blank#image-not-backed-up';
+  try {
+    const images = imageReferences(markdown, undefined, 'snapshot');
+    let text = '', cursor = 0;
+    for (const {start, end} of images) {
+      text += markdown.slice(cursor, start) + placeholder;
+      cursor = end;
+    }
+    return text + markdown.slice(cursor);
+  } catch {
+    // Do not guess which bytes to remove when the lexer cannot locate an image.
+    return undefined;
+  }
 }
 
 interface RetrySnapshot {
   text: string;
-  remote: RemoteFileRef;
+  remote?: RemoteFileRef;
   backupPath: string;
   inFlight?: string;
   before?: number;
@@ -95,7 +108,7 @@ export class VersionBackups {
     this.settings = { ...backupDefaults, ...settings };
     for (const tab of tabs) {
       this.stop(tab);
-      if (tab.remote && !this.settings.initial) delete this.status(tab).initialRetry;
+      if (!this.settings.initial) delete this.status(tab).initialRetry;
       if (tab.remote && oldPath !== this.settings.backupPath) {
         const state = this.status(tab);
         delete state.last;
@@ -136,6 +149,10 @@ export class VersionBackups {
     const retry = typeof body !== 'string' && (kind === 'initial' || text !== tab.content);
     const key = documentKey(tab);
     const state = this.status(tab);
+    // The local bridge writes in order. Queue a failed original before later snapshots.
+    if (!tab.remote && kind !== 'initial' && state.initialRetry && !state.closing) {
+      void this.retry(tab).catch(() => {});
+    }
     const { days, count, mb, backupPath } = this.settings;
     const original = state.initialRetry;
     const previousAuto = state.autoRetry;
@@ -145,14 +162,21 @@ export class VersionBackups {
     if (pending) pending.inFlight = key;
     const current = () => !slot || !pending || (pending.inFlight === key && pending === state[slot]);
     try {
-      const { version, latest = version } = await this.request<{version: Version; latest?: Version}>({
+      const content = snapshotText(text);
+      if (content === undefined) throw Error('无法确定内嵌图片的位置，请检查 Markdown 格式后重试');
+      const { version, latest = version, skipped, stored } = await this.request<{
+        version: Version; latest?: Version; skipped?: boolean; stored?: boolean;
+      }>({
         op: 'create', key, title: tab.title, kind, name, note,
-        content: snapshotText(text), limits: { days, count, mb },
+        content, limits: { days, count, mb },
         ...(retry ? {retry: true} : {}),
         ...(pending?.before ? {before: pending.before} : {}),
       }, tab);
-      // Use the server's timestamp so a retried original cannot displace later edits.
-      if (kind !== 'initial' && original?.backupPath === backupPath) {
+      if (!version || (tab.remote && skipped && !stored)) {
+        throw Error('未能保留此版本，请检查备份数量、期限和容量上限');
+      }
+      // Use the store's clock so a delayed original stays behind later edits.
+      if (kind !== 'initial' && original && (!tab.remote || original.backupPath === backupPath)) {
         original.before = Math.min(original.before ?? version.createdAt, version.createdAt);
       }
       if (kind === 'manual' && state.autoRetry?.backupPath === backupPath &&
@@ -190,7 +214,7 @@ export class VersionBackups {
     const state = this.status(tab);
     if (state.firstEdit && previous !== undefined && !tab.isDraft && this.automaticEvent(tab, 'initial')) {
       // The connection can disappear before its failure reply arrives.
-      if (tab.remote) state.initialRetry = { text: previous, remote: tab.remote, backupPath: this.settings.backupPath };
+      state.initialRetry = { text: previous, remote: tab.remote ?? undefined, backupPath: this.settings.backupPath };
       if (!tab.remote || tab.remote.connectionId) void this.create(tab, 'initial', previous).catch(() => {});
     }
     state.firstEdit = false;
@@ -253,6 +277,8 @@ export class VersionBackups {
     }
     if (explicit && this.automaticEvent(tab, 'onSave')) {
       await this.create(tab, 'auto', tab.savedContent);
+    } else if (!tab.remote && this.status(tab).initialRetry) {
+      await this.retry(tab);
     }
   }
 
@@ -263,8 +289,15 @@ export class VersionBackups {
 
   async retry(tab: NoteTab, fromClose = false): Promise<void> {
     const remote = tab.remote;
-    if (!remote?.identity || !remote.connectionId || tab.awaitingRemote || !this.automatic(tab)) return;
+    if (tab.awaitingRemote || !this.automatic(tab)) return;
     const state = this.status(tab);
+    if (!remote) {
+      const original = state.initialRetry;
+      if (original && !original.remote && !original.inFlight && Boolean(state.closing) === fromClose &&
+          this.automaticEvent(tab, 'initial')) await this.create(tab, 'initial', original.text);
+      return;
+    }
+    if (!remote.identity || !remote.connectionId) return;
     const settings = this.settings;
     for (const kind of ['initial', 'auto'] as const) {
       if (tab.remote !== remote || settings !== this.settings || Boolean(state.closing) !== fromClose) return;
@@ -273,7 +306,7 @@ export class VersionBackups {
       if (kind === 'initial' && (!settings.initial || state.closing?.initial === false)) continue;
       const pending = kind === 'initial' ? state.initialRetry : state.autoRetry;
       if (pending && pending.inFlight !== documentKey(tab) &&
-          pending.remote.identity === remote.identity && pending.remote.remotePath === remote.remotePath &&
+          pending.remote?.identity === remote.identity && pending.remote.remotePath === remote.remotePath &&
           pending.backupPath === this.settings.backupPath) await this.create(tab, kind, pending);
     }
   }

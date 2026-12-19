@@ -53,6 +53,16 @@ struct WindowCloseRunner {
                        "connectionId": "private", "content": "private"]
         ]
         let recovery: Row = ["activeTabId": "draft", "tabs": [draft, remote], "autoReload": true, "watchLocalFiles": false]
+        let legacy = SessionStore(directory: root.appendingPathComponent("legacy-draft"))
+        let legacyFile = legacy.dataDirectory.appendingPathComponent("session.json")
+        try JSONSerialization.data(withJSONObject: recovery).write(to: legacyFile)
+        check(legacy.saveWindowSession(windowId: "second", payload: ["tabs": []]), "second window saves before main")
+        let migrated = SessionStore(directory: legacy.dataDirectory)
+        let main = migrated.loadWindowSession(windowId: "main")
+        check(migrated.savedWindowIds() == ["main", "second"] && main?["activeTabId"] as? String == "draft" &&
+              (main?["tabs"] as? [Row])?.first?["content"] as? String == "in progress",
+              "an interrupted upgrade keeps the original draft on cold start")
+        check(try !String(contentsOf: legacyFile, encoding: .utf8).contains("private"), "migration discards SSH bodies and channels")
         check(sessions.saveWindowSession(windowId: "recovery", payload: recovery), "write recovery")
         check(tabs("recovery").first?["content"] as? String == "in progress", "recover draft after crash")
         let raw = try String(contentsOf: root.appendingPathComponent("session.json"), encoding: .utf8)
@@ -437,6 +447,10 @@ struct WindowCloseRunner {
         let mirror = "https://mirror.example.invalid/release.ZIP?token=temporary"
         let release = UpdateManager.githubReleasesPage + "/tag/v9.9.9"
         let digest = String(repeating: "Ab01", count: 16)
+        for bad in ["", "n/a", "9..1", "9.0.0-preview"] {
+            let reply = manager.updateInfo(version: bad, download: mirror, digest: digest)
+            check(reply["ok"] as? Bool == false && reply["hasUpdate"] == nil, "reject malformed update \(bad)")
+        }
         let valid = manager.updateInfo(version: "9.9.9", download: mirror, digest: digest, page: release)
         check(valid["canAutoInstall"] as? Bool == true && valid["downloadUrl"] as? String == mirror &&
               valid["sha256"] as? String == digest.lowercased(), "allow HTTPS mirror ZIP with 64 hex digits")

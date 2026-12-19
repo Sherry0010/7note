@@ -1,5 +1,6 @@
-import { type Command, type Editor, InputRule, Node } from '@tiptap/core';
+import { type Attributes, type Command, type Editor, InputRule, Node, type NodeViewRenderer } from '@tiptap/core';
 import katex from 'katex';
+import { translate } from './i18n';
 
 export function renderKatexHTML(latex: string, displayMode: boolean): string {
   const trimmed = latex.trim();
@@ -17,10 +18,20 @@ export function renderKatexHTML(latex: string, displayMode: boolean): string {
 
 interface PopoverSession {
   el: HTMLDivElement;
+  anchor: HTMLElement;
+  commit: () => boolean;
   cleanup: () => void;
 }
 
 let activePopover: PopoverSession | null = null;
+
+export function mathPopoverOpen(): boolean {
+  return activePopover !== null;
+}
+
+export function commitMathPopover(): boolean {
+  return activePopover?.commit() ?? true;
+}
 
 export function closeMathPopover(): void {
   if (!activePopover) return;
@@ -28,6 +39,7 @@ export function closeMathPopover(): void {
   activePopover = null;
   session.cleanup();
   session.el.remove();
+  queueMicrotask(() => document.dispatchEvent(new Event('mathpopoverclose')));
 }
 
 interface OpenMathPopoverOptions {
@@ -35,13 +47,12 @@ interface OpenMathPopoverOptions {
   initialLatex: string;
   displayMode: boolean;
   isNewEmpty?: boolean;
-  onCommit: (nextLatex: string) => void;
-  onDelete: () => void;
+  onCommit: (nextLatex: string) => boolean;
   onRefocusEditor: () => void;
 }
 
 function openMathPopover(opts: OpenMathPopoverOptions): void {
-  closeMathPopover();
+  if (activePopover?.anchor === opts.anchor || !commitMathPopover()) return;
 
   const pop = document.createElement('div');
   pop.className = `math-popover ${opts.displayMode ? 'is-block' : 'is-inline'}`;
@@ -64,6 +75,8 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
 
   const preview = document.createElement('div');
   preview.className = 'math-popover-preview';
+  preview.id = 'math-popover-preview';
+  textarea.setAttribute('aria-describedby', preview.id);
 
   const footer = document.createElement('div');
   footer.className = 'math-popover-footer';
@@ -82,8 +95,16 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
   pop.append(header, textarea, preview, footer);
   document.body.appendChild(pop);
 
+  const invalidLineBreak = (value: string) => !opts.displayMode && value.includes('\n') && value !== opts.initialLatex;
   const updatePreview = () => {
     const val = textarea.value.trim();
+    const multiline = invalidLineBreak(val);
+    textarea.setAttribute('aria-invalid', String(multiline));
+    preview.classList.toggle('has-error', multiline);
+    if (multiline) {
+      preview.textContent = translate(document.documentElement.lang === 'en' ? 'en' : 'zh', 'math.singleLine');
+      return;
+    }
     if (!val) {
       preview.innerHTML = '<span class="math-preview-empty">实时预览</span>';
       return;
@@ -96,7 +117,6 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
         strict: false,
         trust: false,
       });
-      preview.classList.remove('has-error');
     } catch {
       preview.innerHTML = katex.renderToString(val, {
         displayMode: opts.displayMode,
@@ -116,44 +136,31 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
     const pad = 12;
     let left = rect.left + rect.width / 2 - popRect.width / 2;
     left = Math.max(pad, Math.min(window.innerWidth - popRect.width - pad, left));
-    let top = rect.bottom + 8;
-    if (top + popRect.height > window.innerHeight - pad) {
-      top = Math.max(pad, rect.top - popRect.height - 8);
-    }
+    const maxTop = window.innerHeight - popRect.height - pad;
+    const top = rect.bottom + 8 <= maxTop ? rect.bottom + 8 : rect.top - popRect.height - 8;
     pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(top)}px`;
+    pop.style.top = `${Math.round(Math.max(pad, Math.min(maxTop, top)))}px`;
   };
   positionPopover();
 
   let closed = false;
-  const finishCommit = () => {
-    if (closed) return;
-    closed = true;
-    const val = textarea.value.trim();
-    closeMathPopover();
-    if (!val) {
-      opts.onDelete();
-    } else {
-      opts.onCommit(val);
+  const finishCommit = (refocus = true, remove = false) => {
+    if (closed) return true;
+    const val = remove ? '' : textarea.value.trim();
+    const changed = remove || opts.isNewEmpty || val !== opts.initialLatex;
+    if (invalidLineBreak(val) || (changed && !opts.onCommit(val))) {
+      textarea.focus();
+      return false;
     }
-    opts.onRefocusEditor();
+    closeMathPopover();
+    if (refocus) opts.onRefocusEditor();
+    return true;
   };
 
   const finishCancel = () => {
     if (closed) return;
-    closed = true;
     closeMathPopover();
-    if (opts.isNewEmpty && !opts.initialLatex.trim()) {
-      opts.onDelete();
-    }
-    opts.onRefocusEditor();
-  };
-
-  const finishDelete = () => {
-    if (closed) return;
-    closed = true;
-    closeMathPopover();
-    opts.onDelete();
+    if (opts.isNewEmpty) opts.onCommit('');
     opts.onRefocusEditor();
   };
 
@@ -163,6 +170,7 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
   });
 
   textarea.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -181,29 +189,37 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
   });
 
   doneBtn.addEventListener('click', () => finishCommit());
-  deleteBtn.addEventListener('click', () => finishDelete());
+  deleteBtn.addEventListener('click', () => finishCommit(true, true));
 
   const onOutsideMouseDown = (e: MouseEvent) => {
     if (e.target instanceof globalThis.Node && (pop.contains(e.target) || opts.anchor.contains(e.target))) {
       return;
     }
-    finishCommit();
+    if (!finishCommit(false)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
 
-  const onResize = () => positionPopover();
-
+  const scroll = opts.anchor.closest('.editor-scroll');
+  scroll?.addEventListener('scroll', positionPopover, { passive: true });
+  window.addEventListener('resize', positionPopover);
+  const observer = new ResizeObserver(positionPopover);
+  observer.observe(pop);
   window.setTimeout(() => {
-    if (!closed) {
-      document.addEventListener('mousedown', onOutsideMouseDown, true);
-      window.addEventListener('resize', onResize);
-    }
+    if (!closed) document.addEventListener('mousedown', onOutsideMouseDown, true);
   }, 0);
 
   activePopover = {
     el: pop,
+    anchor: opts.anchor,
+    commit: () => finishCommit(false),
     cleanup: () => {
+      closed = true;
       document.removeEventListener('mousedown', onOutsideMouseDown, true);
-      window.removeEventListener('resize', onResize);
+      scroll?.removeEventListener('scroll', positionPopover);
+      window.removeEventListener('resize', positionPopover);
+      observer.disconnect();
     },
   };
 
@@ -254,6 +270,9 @@ function normalizeLegacyDoubleEscapedInline(latex: string): string {
   return latex;
 }
 
+// In "$20，$x$" the second dollar opens the formula, including while typing.
+const pricePrefix = /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[，。、：；！？,.:;!?]$/;
+
 function tokenizeInlineMath(src: string): { type: 'inlineMath'; raw: string; latex: string } | undefined {
   // \( ... \) inline LaTeX syntax
   if (src.startsWith('\\(')) {
@@ -292,6 +311,7 @@ function tokenizeInlineMath(src: string): { type: 'inlineMath'; raw: string; lat
       // Avoid misparsing currency like "$5 and $10"
       if (src[i + 1] && /[0-9]/.test(src[i + 1])) return undefined;
       const latex = normalizeLegacyDoubleEscapedInline(src.slice(1, i));
+      if (pricePrefix.test(latex) && src[i + 1] && !/[\s$]/.test(src[i + 1])) return undefined;
       return {
         type: 'inlineMath',
         raw: src.slice(0, i + 1),
@@ -317,37 +337,78 @@ function openNodePopover(
     displayMode,
     isNewEmpty,
     onCommit: (nextLatex) => {
-      if (typeof getPos !== 'function') return;
+      if (typeof getPos !== 'function' || !dom.isConnected) return false;
       const pos = getPos();
-      if (typeof pos !== 'number') return;
-      const curNode = editor.state.doc.nodeAt(pos);
-      if (!curNode || curNode.type.name !== nodeTypeName) return;
-      editor
-        .chain()
-        .command(({ tr }) => {
-          tr.setNodeMarkup(pos, undefined, { ...curNode.attrs, latex: nextLatex });
-          return true;
-        })
-        .run();
-    },
-    onDelete: () => {
-      if (typeof getPos !== 'function') return;
-      const pos = getPos();
-      if (typeof pos !== 'number') return;
-      const curNode = editor.state.doc.nodeAt(pos);
-      if (!curNode || curNode.type.name !== nodeTypeName) return;
-      editor
-        .chain()
-        .command(({ tr }) => {
-          tr.delete(pos, pos + curNode.nodeSize);
-          return true;
-        })
-        .run();
+      if (typeof pos !== 'number') return false;
+      const { doc, tr } = editor.state;
+      const node = doc.nodeAt(pos);
+      if (node?.type.name !== nodeTypeName || node.attrs.latex !== currentLatex) return false;
+      if (nextLatex) tr.setNodeAttribute(pos, 'latex', nextLatex);
+      else tr.delete(pos, pos + node.nodeSize);
+      editor.view.dispatch(tr);
+      // A Markdown safety check can reject the edit. Keep the input available.
+      return editor.state.doc !== doc && (!nextLatex || editor.state.doc.nodeAt(pos)?.attrs.latex === nextLatex);
     },
     onRefocusEditor: () => {
       editor.commands.focus();
     },
   });
+}
+
+const newMathBlocks = new WeakSet();
+
+function mathAttributes(): Attributes {
+  return {
+    latex: {
+      default: '',
+      parseHTML: el => el.getAttribute('data-latex') ||
+        el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() || el.textContent || '',
+      renderHTML: attrs => ({ 'data-latex': String(attrs.latex ?? '') }),
+    },
+  };
+}
+
+function mathNodeView(): NodeViewRenderer {
+  return ({ node, getPos, editor }) => {
+    const block = node.type.name === 'blockMath';
+    const dom = document.createElement(block ? 'div' : 'span');
+    dom.className = block ? 'math-block' : 'math-inline';
+    dom.dataset.type = block ? 'block-math' : 'inline-math';
+    dom.contentEditable = 'false';
+    dom.title = block ? '点击编辑公式块' : '点击编辑公式';
+
+    const render = (latex: string) => {
+      dom.dataset.latex = latex;
+      dom.innerHTML = renderKatexHTML(latex, block);
+    };
+    render(String(node.attrs.latex ?? ''));
+    dom.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      openNodePopover(editor, dom, getPos, block ? 'blockMath' : 'inlineMath', dom.dataset.latex!, block);
+    });
+
+    if (block && newMathBlocks.delete(node)) {
+      queueMicrotask(() => {
+        if (!activePopover && dom.isConnected && !dom.closest('.hidden') && !dom.dataset.latex) {
+          openNodePopover(editor, dom, getPos, 'blockMath', '', true, true);
+        }
+      });
+    }
+    return {
+      dom,
+      update(updated) {
+        if (updated.type !== node.type) return false;
+        const latex = String(updated.attrs.latex ?? '');
+        if (latex !== dom.dataset.latex) render(latex);
+        return true;
+      },
+      selectNode() { dom.classList.add('is-selected'); },
+      deselectNode() { dom.classList.remove('is-selected'); },
+      stopEvent: event => event.type === 'click',
+      ignoreMutation: () => true,
+    };
+  };
 }
 
 /** Inline LaTeX math node ($...$ and \(...\)) with lossless Markdown round-trip and click-to-edit popover */
@@ -358,19 +419,7 @@ export const InlineMath = Node.create({
   atom: true,
   selectable: true,
 
-  addAttributes() {
-    return {
-      latex: {
-        default: '',
-        parseHTML: (el) =>
-          el.getAttribute('data-latex') ||
-          el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() ||
-          el.textContent ||
-          '',
-        renderHTML: (attrs) => ({ 'data-latex': String(attrs.latex ?? '') }),
-      },
-    };
-  },
+  addAttributes: mathAttributes,
 
   parseHTML() {
     return [
@@ -412,6 +461,7 @@ export const InlineMath = Node.create({
 
   renderMarkdown(node) {
     const latex = String(node.attrs?.latex ?? '');
+    if (latex.includes('\n')) return '\\(' + latex + '\\)';
     return `$${latex}$`;
   },
 
@@ -426,7 +476,7 @@ export const InlineMath = Node.create({
             if (prevChar === '\\' || prevChar === '$') return null;
           }
           const latex = match[1];
-          if (!latex) return null;
+          if (!latex || pricePrefix.test(latex)) return null;
           chain()
             .deleteRange(range)
             .insertContent({ type: this.name, attrs: { latex } })
@@ -436,53 +486,7 @@ export const InlineMath = Node.create({
     ];
   },
 
-  addNodeView() {
-    return ({ node, getPos, editor }) => {
-      const dom = document.createElement('span');
-      dom.className = 'math-inline';
-      dom.dataset.type = 'inline-math';
-      dom.contentEditable = 'false';
-      dom.title = '点击编辑公式';
-
-      let currentLatex = String(node.attrs.latex ?? '');
-      const render = (latex: string) => {
-        currentLatex = latex;
-        dom.dataset.latex = latex;
-        dom.innerHTML = renderKatexHTML(latex, false);
-      };
-      render(currentLatex);
-
-      dom.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openNodePopover(editor, dom, getPos, 'inlineMath', currentLatex, false);
-      });
-
-      return {
-        dom,
-        update(updatedNode) {
-          if (updatedNode.type !== node.type) return false;
-          const nextLatex = String(updatedNode.attrs.latex ?? '');
-          if (nextLatex !== currentLatex) {
-            render(nextLatex);
-          }
-          return true;
-        },
-        selectNode() {
-          dom.classList.add('is-selected');
-        },
-        deselectNode() {
-          dom.classList.remove('is-selected');
-        },
-        stopEvent(event) {
-          return event.type === 'click';
-        },
-        ignoreMutation() {
-          return true;
-        },
-      };
-    };
-  },
+  addNodeView: mathNodeView,
 });
 
 function standaloneMathMarker({ $from, empty }: Editor['state']['selection'], marker = '$$'): boolean {
@@ -495,7 +499,9 @@ const replaceMathMarker: Command = ({ state, tr }) => {
   const type = state.schema.nodes.blockMath;
   if (!type) return false;
   const { $from } = state.selection;
-  tr.replaceWith($from.before(), $from.after(), type.create({ latex: '' }));
+  const block = type.create({ latex: '' });
+  newMathBlocks.add(block);
+  tr.replaceWith($from.before(), $from.after(), block);
   return true;
 };
 
@@ -506,33 +512,13 @@ export const BlockMath = Node.create({
   atom: true,
   selectable: true,
 
-  addAttributes() {
-    return {
-      latex: {
-        default: '',
-        parseHTML: (el) =>
-          el.getAttribute('data-latex') ||
-          el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() ||
-          el.textContent ||
-          '',
-        renderHTML: (attrs) => ({ 'data-latex': String(attrs.latex ?? '') }),
-      },
-    };
-  },
+  addAttributes: mathAttributes,
 
   parseHTML() {
     return [
       { tag: 'div[data-type="block-math"]' },
       {
-        tag: 'span.katex-display',
-        priority: 65,
-        getAttrs: (el) => {
-          const tex = (el as HTMLElement).querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
-          return tex ? { latex: tex } : false;
-        },
-      },
-      {
-        tag: 'div.katex-display',
+        tag: 'span.katex-display, div.katex-display',
         priority: 65,
         getAttrs: (el) => {
           const tex = (el as HTMLElement).querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
@@ -617,60 +603,5 @@ export const BlockMath = Node.create({
     };
   },
 
-  addNodeView() {
-    return ({ node, getPos, editor }) => {
-      const dom = document.createElement('div');
-      dom.className = 'math-block';
-      dom.dataset.type = 'block-math';
-      dom.contentEditable = 'false';
-      dom.title = '点击编辑公式块';
-
-      let currentLatex = String(node.attrs.latex ?? '');
-      const render = (latex: string) => {
-        currentLatex = latex;
-        dom.dataset.latex = latex;
-        dom.innerHTML = renderKatexHTML(latex, true);
-      };
-      render(currentLatex);
-
-      dom.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openNodePopover(editor, dom, getPos, 'blockMath', currentLatex, true);
-      });
-
-      // If newly created empty block via $$ + Enter/Space, auto-open editor popover
-      if (!currentLatex) {
-        window.setTimeout(() => {
-          if (dom.isConnected && !currentLatex) {
-            openNodePopover(editor, dom, getPos, 'blockMath', '', true, true);
-          }
-        }, 20);
-      }
-
-      return {
-        dom,
-        update(updatedNode) {
-          if (updatedNode.type !== node.type) return false;
-          const nextLatex = String(updatedNode.attrs.latex ?? '');
-          if (nextLatex !== currentLatex) {
-            render(nextLatex);
-          }
-          return true;
-        },
-        selectNode() {
-          dom.classList.add('is-selected');
-        },
-        deselectNode() {
-          dom.classList.remove('is-selected');
-        },
-        stopEvent(event) {
-          return event.type === 'click';
-        },
-        ignoreMutation() {
-          return true;
-        },
-      };
-    };
-  },
+  addNodeView: mathNodeView,
 });

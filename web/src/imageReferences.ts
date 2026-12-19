@@ -80,16 +80,6 @@ export function saveImages(text: string, tab: NoteTab, all: boolean, saveAs: boo
   return { images, imported, content: content + portableText(text.slice(last), tab.imports) };
 }
 
-function endOfAlt(raw: string) {
-  let depth = 1;
-  for (let i = 2; i < raw.length; ++i) {
-    if (raw[i] === '\\') ++i;
-    else if (raw[i] === '[') ++depth;
-    else if (raw[i] === ']' && !--depth) return i + 1;
-  }
-  return -1;
-}
-
 // Marked can split a raw-text element across several inline tokens. Consume
 // complete tags (including quoted attributes) before looking at the next '<'.
 function scanHtml(raw: string, excluded: string[], image: (start: number, rawSrc: string, src: string) => void,
@@ -154,10 +144,12 @@ export function verifyImagePaths(text: string, paths: string[]): string[] | unde
   if (images.length === paths.length && images.every((src, i) => src === paths[i])) return [...links];
 }
 
-export function imageReferences(text: string, imports?: string[], mode: 'preview' | 'organize' | 'new' = 'preview'): ImageReference[] {
+export function imageReferences(text: string, imports?: string[], mode: 'preview' | 'organize' | 'new' | 'snapshot' = 'preview'): ImageReference[] {
   const onlyNew = mode === 'new';
   if (onlyNew && (!imports?.length || !text.includes(';7note='))) return [];
   const result: ImageReference[] = [];
+  const used = new Set<string>();
+  const definitions = new Map<ImageReference, string>();
   const lexer = new markdown.Lexer();
   const excluded: string[] = [];
   const cr: number[] = [];
@@ -178,6 +170,7 @@ export function imageReferences(text: string, imports?: string[], mode: 'preview
   // link labels, and definitions are never interpreted as files by a regex.
   function scan(tokens: MarkdownToken[], from: number, limit: number, input = source, project = offset): number {
     function add(i: number, j: number, href: string, attrs: Partial<ImageReference>) {
+      if (mode === 'snapshot' && !/^data:image\//i.test(href.replace(/[\t\r\n]/g, '').trimStart())) return;
       const src = portableText(href, imports);
       if (!src || (onlyNew && src === href)) return;
       const start = project(i), end = project(j);
@@ -201,11 +194,19 @@ export function imageReferences(text: string, imports?: string[], mode: 'preview
       if (token.type === 'image') {
         // The nested tokens are the alt label, never a separate image.
         if (excluded.length || typeof token.href !== 'string') { cursor = end; continue; }
-        const altEnd = endOfAlt(raw);
-        if (altEnd === -1) { uncertain(); return limit; }
+        // A closing bracket inside a code span is part of the label.
+        const {link, reflink, nolink} = markdown.Lexer.rules.inline.gfm;
+        const match = link.exec(raw) ?? reflink.exec(raw) ?? nolink.exec(raw);
+        if (!match) { uncertain(); return limit; }
+        const altEnd = match[1].length + 3;
         if (raw[altEnd] !== '(') {
-          // Inline only this image's reference, not the shared definition of a link.
-          add(pos + altEnd, end, token.href, { reference: true, title: token.title || '' });
+          if (mode === 'snapshot') {
+            const label = match[2] || match[1];
+            used.add(label.toLowerCase().replace(/\s+/g, ' '));
+          } else {
+            // Organize only this image, leaving a shared link definition intact.
+            add(pos + altEnd, end, token.href, { reference: true, title: token.title || '' });
+          }
         } else {
           let i = altEnd + 1;
           while (/\s/.test(raw[i])) ++i;
@@ -224,6 +225,12 @@ export function imageReferences(text: string, imports?: string[], mode: 'preview
           }
           add(pos + i, pos + j, token.href, {});
         }
+      } else if (mode === 'snapshot' && token.type === 'def' && /^data:image\//i.test(token.href)) {
+        // A reference image stores its bytes in the definition, not the label.
+        const i = raw.indexOf(token.href, raw.indexOf(']:') + 2);
+        if (i < 0) { uncertain(); return limit; }
+        add(pos + i, pos + i + token.href.length, token.href, {});
+        definitions.set(result[result.length - 1], token.tag);
       } else if (token.type === 'html') {
         scanHtml(raw, excluded, (start, value, src) => add(pos + start, pos + start + value.length, src, {}));
       } else if (token.type === 'list' && token.ordered && token.items?.[0]?.text == null) {
@@ -280,7 +287,7 @@ export function imageReferences(text: string, imports?: string[], mode: 'preview
     return cursor;
   }
   scan(lexer.lex(source), 0, source.length);
-  return result;
+  return definitions.size ? result.filter(ref => !definitions.has(ref) || used.has(definitions.get(ref)!)) : result;
 }
 
 export function isWebImage(src: string): boolean {

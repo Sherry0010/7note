@@ -27,12 +27,27 @@ final class ImageAssetStore {
             sourceDirectory = item["sourceDirectory"] as? String
         }
 
-        func replacement(_ path: String) -> String {
-            guard reference else { return path }
-            guard let title, !title.isEmpty else { return "(\(path))" }
+        func relocated(_ path: String) throws -> (src: String, raw: String) {
+            let suffix = src.prefix(5).lowercased() == "data:" ? "" : String(src.drop { $0 != "?" && $0 != "#" })
+            let href = path + suffix
+            if !reference {
+                guard !suffix.isEmpty, raw != src else { return (href, href) }
+                // Keep the original HTML entities and Markdown escapes, but verify moves with the parsed URL.
+                let delimiter = #"\?|(?<!&)#|&(?:quest|num|#0*(?:35|63)|#[xX]0*(?:23|3[fF]));"#
+                guard let match = raw.range(of: delimiter, options: .regularExpression) else {
+                    throw LocalFileError("无法确定图片参数位置，请检查图片链接")
+                }
+                return (href, path + raw[match.lowerBound...])
+            }
+            var destination = href
+            if suffix.contains(where: { $0.isWhitespace || "()\\<>".contains($0) }) {
+                destination = "<" + href.replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: ">", with: "\\>") + ">"
+            }
+            guard let title, !title.isEmpty else { return (href, "(\(destination))") }
             let escaped = title.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
-            return "(\(path) \"\(escaped)\")"
+            return (href, "(\(destination) \"\(escaped)\")")
         }
     }
 
@@ -89,7 +104,9 @@ final class ImageAssetStore {
                    relativeTo: base).absoluteURL.standardizedFileURL
     }
 
-    private func localURL(_ src: String, base: URL) -> URL? {
+    private func localURL(_ href: String, base: URL) -> URL? {
+        let src = String(href.prefix { $0 != "#" && $0 != "?" })
+        guard !src.isEmpty else { return nil }
         if src.lowercased().hasPrefix("file:") {
             guard let url = URLComponents(string: src), url.path.hasPrefix("/"), !url.path.contains("\0"),
                   (url.host ?? "").isEmpty || url.host?.lowercased() == "localhost" else { return nil }
@@ -174,7 +191,7 @@ final class ImageAssetStore {
                 throw LocalFileError("图片位置已变化，请重试")
             }
             boundary = NSMaxRange(ref.range)
-            let target: Asset
+            let target: URL
             if ref.src.lowercased().hasPrefix("data:image/") {
                 guard let comma = ref.src.firstIndex(of: ",") else { throw LocalFileError("内嵌图片格式无效") }
                 let header = ref.src[..<comma].lowercased()
@@ -185,7 +202,7 @@ final class ImageAssetStore {
                 guard let ext = UTType(mimeType: mime)?.preferredFilenameExtension, Self.mimeTypes[ext] != nil else {
                     throw LocalFileError("无法预览该图片格式，请转换为 PNG 或 JPEG 后再试")
                 }
-                target = try store(data, ext: ext, source: nil)
+                target = try store(data, ext: ext, source: nil).url
             } else {
                 guard organizing, let url = localURL(ref) else { continue }
                 let input = try source(url)
@@ -199,20 +216,19 @@ final class ImageAssetStore {
                    (try? LocalFileStamp.at(url.deletingLastPathComponent()))?.identity == folder.identity {
                     // A Save As can use a different source directory. Rewrite
                     // that path without copying or removing any existing file.
-                    let path = relativePath(url)
-                    imagePaths[index] = path
-                    if path != ref.src { edits.append((ref.range, ref.replacement(path))) }
-                    continue
-                }
-                target = try store(data, ext: url.pathExtension, source: url)
-                if move, target.stamp.identity != stamp.identity {
-                    guard stamp.links == 1 else { throw LocalFileError("请使用复制模式整理有多个硬链接的图片", url) }
-                    moves[url] = Asset(url: url, stamp: stamp, digest: target.digest)
+                    target = url
+                } else {
+                    let asset = try store(data, ext: url.pathExtension, source: url)
+                    target = asset.url
+                    if move, asset.stamp.identity != stamp.identity {
+                        guard stamp.links == 1 else { throw LocalFileError("请使用复制模式整理有多个硬链接的图片", url) }
+                        moves[url] = Asset(url: url, stamp: stamp, digest: asset.digest)
+                    }
                 }
             }
-            let path = relativePath(target.url)
-            imagePaths[index] = path
-            edits.append((ref.range, ref.replacement(path)))
+            let link = try ref.relocated(relativePath(target))
+            imagePaths[index] = link.src
+            if link.src != ref.src { edits.append((ref.range, link.raw)) }
         }
         let output = NSMutableString(string: text)
         for (range, value) in edits.reversed() { output.replaceCharacters(in: range, with: value) }
@@ -484,9 +500,7 @@ final class ImageAssetStore {
                       path.hasPrefix("/"), !path.contains("\0") else { continue }
                 url = URL(fileURLWithPath: path)
             } else {
-                let path = String(href.prefix { $0 != "#" && $0 != "?" })
-                guard !path.isEmpty else { continue }
-                url = localURL(path, base: parent)
+                url = localURL(href, base: parent)
             }
             guard let url,
                   let file = try? LocalFileStamp.at(url.resolvingSymlinksInPath()) else { continue }
