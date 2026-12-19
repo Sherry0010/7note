@@ -10,7 +10,9 @@ import shutil
 
 root = Path(__file__).resolve().parents[1]
 out = root / "build"
-info = plistlib.loads((out / "7note.app/Contents/Info.plist").read_bytes())
+info = plistlib.loads((out / "Products.noindex/7note.app/Contents/Info.plist").read_bytes())
+if info["CFBundleIdentifier"] != "com.youngzhi.7note":
+    raise SystemExit("Unexpected app identifier")
 version = info["CFBundleShortVersionString"]
 tag = "v" + version
 package = json.loads((root / "web/package.json").read_text())
@@ -29,7 +31,11 @@ if not section:
 date, notes = section.groups()
 repo = "https://github.com/Sherry0010/7note"
 dmg = out / f"7note-{tag}-arm64.dmg"
-archive = dmg.with_suffix(".zip")
+# 1.1.0 guesses the old ZIP name when the feed is unavailable. Its installer
+# hangs on quit. With the feed, it opens htmlUrl if the raw URL lacks ".zip".
+# 1.1.1+ read the decoded path extension and verify the actual ZIP digest.
+archive = dmg.with_name(dmg.stem + "-update.zip")
+download = f"{repo}/releases/download/{tag}/{archive.stem}%2Ezip"
 stable = out / "7note-arm64.dmg"
 shutil.copyfile(dmg, stable)
 
@@ -42,7 +48,7 @@ feed = {
     "version": version,
     "pubDate": date,
     "notes": notes.split("### English")[0].strip().replace("### ", "").replace("`", ""),
-    "url": f"{repo}/releases/download/{tag}/{archive.name}",
+    "url": download,
     "htmlUrl": f"{repo}/releases/tag/{tag}",
     "sha256": sha256(archive),
 }

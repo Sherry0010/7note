@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="7note"
 BUILD_DIR="$ROOT/build"
-APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+APP_BUNDLE="$BUILD_DIR/Products.noindex/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 
 echo "==> [1/4] Building web editor bundle..."

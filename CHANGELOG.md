@@ -1,5 +1,24 @@
 # 更新日志 · Changelog
 
+## 1.1.2 · 2026-12-19
+
+### 升级方法
+
+- **从 1.1.0 升级**请先保存文档，尤其是 SSH 修改，然后正常退出。旧版更新器可能卡在退出阶段。请下载本页 DMG，将 `7note.app` 拖到「应用程序」并选择「替换」，推出镜像后从「应用程序」启动。
+- **从 1.1.1 升级**可在「应用程序」中打开 7note，选择「7note → 检查更新… → 立即更新并重启」。请在退出提示中处理未保存的修改。
+
+### 应用与更新
+
+- 继续使用原有的应用标识、文档设置和本地历史。构建产物放入不参与索引的目录，更新时的回退副本不再使用 `.app` 后缀。已有副本不会被自动删除。
+- 关闭最后一个窗口后也可从菜单检查更新。更新清单不可用时尝试通过 GitHub 的发布附件和 SHA-256 校验值更新。若无法验证或运行的是不能原位更新的副本，会显示手动升级指引。
+- 检查或安装失败时在当前面板显示原因，可直接重试。更新重启仍会确认未保存的修改，取消后可重新发起更新。
+
+### English
+
+**Upgrading from 1.1.0** requires a one-time manual upgrade because the old updater can hang during quit. Save your work, including SSH changes, quit 7note and use the DMG to replace the app in Applications. Eject the disk image before launching. **From 1.1.1**, use Check for Updates in the installed app.
+
+Version 1.1.2 keeps the existing app identity and data. It reduces duplicate app entries, checks for updates even with no open window, and can verify downloads using GitHub release digests when the feed is unavailable. Failed or cancelled updates can be retried.
+
 ## 1.1.1 · 2026-12-17
 
 ### 保存与图片

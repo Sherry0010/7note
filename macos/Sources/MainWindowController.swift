@@ -53,6 +53,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private(set) var isWebReady = false
     var isClosing = false
     private var pendingURLs: [URL] = []
+    private var pendingUpdateCheck = false
 
     init(
         windowId: String = "win_\(UUID().uuidString.prefix(8))",
@@ -149,6 +150,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func checkUpdates() {
+        pendingUpdateCheck = !isWebReady
+        if isWebReady { bridge.sendCommand(type: "checkUpdates") }
+    }
+
     private func handleWebReady() {
         isWebReady = true
         UpdateManager.confirmLaunch()
@@ -157,6 +163,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             pendingURLs.removeAll()
             openFiles(queued)
         }
+        if pendingUpdateCheck { checkUpdates() }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {

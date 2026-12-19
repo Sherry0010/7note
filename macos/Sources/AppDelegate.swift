@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isTerminating else { return .terminateLater }
         guard !windowControllers.isEmpty else { return .terminateNow }
         guard !closeInProgress, windowControllers.allSatisfy(\.isWebReady) else {
-            UpdateManager.shared.cancelStagedRestart()
+            cancelUpdateRestart()
             NSSound.beep()
             return .terminateCancel
         }
@@ -66,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !authorized {
                 targets.forEach { $0.isClosing = false }
                 isTerminating = false
-                if quitting { UpdateManager.shared.cancelStagedRestart() }
+                if quitting { cancelUpdateRestart() }
             }
             if quitting {
                 NSApp.reply(toApplicationShouldTerminate: authorized)
@@ -82,6 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    @MainActor private func cancelUpdateRestart() {
+        guard let owner = UpdateManager.shared.cancelStagedRestart() else { return }
+        windowControllers.first { $0.windowId == owner }?.bridge.sendCommand(type: "updateRestartCancelled")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -386,7 +391,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func cmdCheckUpdates() {
-        activeController?.bridge.sendCommand(type: "checkUpdates")
+        guard launched, !closeInProgress, !isTerminating else { NSSound.beep(); return }
+        let controller = activeController ?? createWindow(windowId: SessionStore.shared.savedWindowIds().first ?? "main",
+                                                          autosaveFrame: true)
+        controller.showWindow(nil)
+        controller.checkUpdates()
     }
 
     @objc private func cmdSetDefaultMarkdownApp() {

@@ -18,19 +18,19 @@ struct WindowCloseRunner {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        func finish(_ code: Int32) -> Never {
+        // A main-queue timeout would hang along with a broken terminateLater.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
+            print("Close test timed out")
             try? FileManager.default.removeItem(at: root)
-            exit(code)
+            exit(1)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { print("Close test timed out"); finish(1) }
         Task {
             do {
                 try await run(root)
-                print("\(checks) session and window close checks passed")
-                finish(0)
             } catch {
                 print((error as NSError).userInfo)
-                finish(1)
+                try? FileManager.default.removeItem(at: root)
+                exit(1)
             }
         }
         app.run()
@@ -283,6 +283,68 @@ struct WindowCloseRunner {
               return !document.getElementById('backup-remote').checked && !document.getElementById('backup-onClose').checked &&
                 document.getElementById('backup-backupPath').value === '~/same'
               """) as? Bool == true, "both senders receive the same merged settings")
+        }
+
+        let target = await editor("restart")
+        try await js(target, "cmd('toggleMode'); typeText('unsaved before restart')")
+        let quit = UpdateQuit(sessions, target)
+        updateQuit = quit
+        NSApp.delegate = quit
+        quit.schedule()
+    }
+
+    // NSApp.delegate and WebBridge.webView are weak.
+    private static var updateQuit: UpdateQuit?
+
+    // Exercise the actual updater timer and AppKit quit loop with a suspended
+    // local task. This test delegate never starts an installer.
+    @MainActor final class UpdateQuit: NSObject, NSApplicationDelegate {
+        let manager = UpdateManager()
+        let sessions: SessionStore
+        let editor: WebBridge
+        let view: WKWebView
+        var prompts = 0
+
+        init(_ sessions: SessionStore, _ editor: WebBridge) {
+            self.sessions = sessions
+            self.editor = editor
+            view = editor.webView!
+        }
+
+        func schedule() {
+            let stage = sessions.dataDirectory.appendingPathComponent("restart-\(prompts)")
+            let task = URLSession.shared.downloadTask(with: stage)
+            let request = UpdateManager.Download(task: task, owner: editor.windowId,
+                sha256: String(repeating: "a", count: 64), version: "9.9.9", progress: { _ in },
+                completion: { check($0["restarting"] as? Bool == true, "updater requests restart") })
+            check(manager.begin(request), "updater accepts initial request and retry")
+            manager.scheduleRestart(for: task, script: stage.appendingPathComponent("unused.sh"))
+        }
+
+        func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+            let cancel = prompts == 0
+            Task { @MainActor in
+                let allowed = await CloseCoordinator.run([editor], sessions: sessions, keepWindows: true,
+                    prompt: { groups, _ in
+                        self.prompts += 1
+                        check(groups.map(\.count) == [1], "update quit sees the unsaved draft")
+                        return cancel ? "cancel" : "discard"
+                    }, notify: { message, _ in check(false, message) })
+                check(allowed == !cancel && editor.sessionClosed == allowed, "quit follows the update decision")
+                if cancel {
+                    check(manager.cancelStagedRestart() == editor.windowId,
+                          "quit cancellation notifies the window that requested the update")
+                }
+                sender.reply(toApplicationShouldTerminate: allowed)
+                if cancel { schedule() }
+            }
+            return .terminateLater
+        }
+
+        func applicationWillTerminate(_ notification: Notification) {
+            check(prompts == 2 && editor.sessionClosed, "only the confirmed retry terminates the app")
+            try? FileManager.default.removeItem(at: sessions.dataDirectory)
+            print("\(checks) session and window close checks passed")
         }
     }
 

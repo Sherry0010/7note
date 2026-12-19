@@ -23,6 +23,11 @@ handler.postMessage = message => {
   const {id,action} = message;
   if (action === 'checkUpdates') checksInFlight.push(id);
   else if (action === 'installUpdate') {
+    if (message.payload.downloadUrl === 'manual') {
+      check(!message.payload.sha256, 'a manual download never requests automatic installation');
+      receive(id, {ok:true, openedBrowser:true});
+      return;
+    }
     check(message.payload.version === '9.0.0' && message.payload.sha256 === 'f'.repeat(64), 'pass expected release and digest to the installer');
     download = id;
   }
@@ -35,11 +40,16 @@ handler.postMessage = message => {
 cmd('checkUpdates');
 cmd('checkUpdates');
 check(checksInFlight.length === 2,'two outstanding checks');
+check($('toast-text').textContent.includes('正在检查'), 'checking from the app menu gives immediate feedback');
 const available = {ok:true,hasUpdate:true,latestVersion:'9.0.0',canAutoInstall:true,downloadUrl:'offline',sha256:'f'.repeat(64)};
 receive(checksInFlight[1],available);
 await wait(60);
 $('btn-update-install').click();
 check(download && $('btn-update-install').disabled, 'download started');
+cmd('updateProgress', 0.999);
+check($('update-progress-text').textContent.includes('99%') && $('btn-update-later').textContent === '取消更新', 'allow cancellation until download completes');
+cmd('updateProgress', 1);
+check($('update-progress-text').textContent.includes('校验') && !$('update-progress-text').textContent.includes('重启'), 'checking the package does not imply an imminent restart');
 receive(checksInFlight[0],{...available,latestVersion:'8.0.0'});
 await wait(80);
 check($('btn-update-install').disabled && $('update-new-ver').textContent === 'v9.0.0', 'ignore late update while downloading');
@@ -51,7 +61,41 @@ check(cancellations === 1,'cancel still reaches owner after a late check');
 cmd('checkUpdates');
 receive(checksInFlight.at(-1),{...available,canAutoInstall:false,sha256:''});
 await wait(60);
-check($('btn-update-install').textContent === '前往下载','manual download when checksum is missing');
+cmd('updateProgress',1);
+check($('btn-update-install').textContent === '前往下载' && $('update-progress-text').textContent.includes('无法验证'), 'late progress cannot obscure a missing checksum');
+$('btn-update-close').click();
+cmd('openSettings');
+sel('[data-settings-tab="about"]').click();
+$('btn-check-updates').click();
+receive(checksInFlight.at(-1), null, 'offline');
+await until(() => !$('btn-check-updates').disabled && $('update-check-status').offsetHeight &&
+  $('update-check-status').textContent.includes('offline'), 'failed check is visible inside About and permits retry');
+$('btn-check-updates').click();
+receive(checksInFlight.at(-1), {ok:true, hasUpdate:false});
+await until(() => $('update-check-status').textContent.includes('最新版本'), 'check result stays visible above the settings overlay');
+$('btn-check-updates').click();
+receive(checksInFlight.at(-1), {...available, canAutoInstall:false, manualReason:'location', downloadUrl:'manual'});
+await until(() => $('update-progress-text').textContent.includes('替换') && $('update-progress-text').textContent.includes('保留两者'), 'explain how to replace a copy that cannot be updated in place');
+cmd('syncPreferences', {language:'en'});
+check($('btn-update-install').textContent === 'Download' && $('update-progress-text').textContent.includes('Keep Both'), 'a language change cannot relabel a manual download as an in-app update');
+cmd('syncPreferences', {language:'zh'});
+$('btn-update-install').click();
+await until(() => $('update-modal-overlay').classList.contains('hidden'), 'manual download leaves no progress dialog');
+cmd('checkUpdates');
+receive(checksInFlight.at(-1), {...available});
+await until(() => !$('update-modal-overlay').classList.contains('hidden'), 'another check after manual download');
+$('btn-update-install').click();
+receive(download, null, 'test download failed');
+await until(() => !$('btn-update-install').disabled && $('update-progress-text').offsetHeight &&
+  $('update-progress-text').textContent.includes('test download failed'), 'installer failure is visible and retryable');
+$('btn-update-install').click();
+receive(download, {ok:true, restarting:true});
+await until(() => $('update-modal-overlay').classList.contains('hidden') && cancellations === 1, 'release the modal before the save prompt without cancelling staging');
+cmd('updateRestartCancelled');
+check($('toast-text').textContent.includes('更新已取消'), 'report cancellation of the staged update');
+cmd('checkUpdates');
+receive(checksInFlight.at(-1), {...available});
+await until(() => !$('update-modal-overlay').classList.contains('hidden') && !$('btn-update-install').disabled, 'cancelled restart can be retried');
 $('btn-update-close').click();
 handler.postMessage = forward;
 

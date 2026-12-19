@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="7note"
 BUILD_DIR="$ROOT/build"
-APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+APP_BUNDLE="$BUILD_DIR/Products.noindex/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/macos/Info.plist")"
 DMG_PATH="$BUILD_DIR/${APP_NAME}-v${VERSION}-arm64.dmg"
-STAGE_DIR="$BUILD_DIR/dmg-stage"
+STAGE_DIR="$BUILD_DIR/Products.noindex/dmg-stage"
 
 BUILD_ARCH=arm64 "$ROOT/scripts/build.sh"
 if [[ "$(lipo -archs "$CONTENTS/MacOS/$APP_NAME")" != arm64 ]]; then
@@ -17,7 +17,7 @@ if [[ "$(lipo -archs "$CONTENTS/MacOS/$APP_NAME")" != arm64 ]]; then
 fi
 
 echo "==> Creating arm64 ZIP archive (for in-app auto-update)..."
-ZIP_PATH="$BUILD_DIR/${APP_NAME}-v${VERSION}-arm64.zip"
+ZIP_PATH="$BUILD_DIR/${APP_NAME}-v${VERSION}-arm64-update.zip"
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 ZIP_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
@@ -32,7 +32,7 @@ cat > "$STAGE_DIR/首次打开说明.txt" <<EOF
 7note v${VERSION} 安装说明（macOS 13 及以上，仅适用于 Apple Silicon Mac）
 
 1. 升级前请先保存所有修改，尤其是 SSH 文档，并退出旧版。
-2. 将 7note.app 拖入 Applications（应用程序）文件夹。
+2. 将 7note.app 拖入 Applications（应用程序）文件夹。升级时选择「替换」，随后推出安装镜像，从「应用程序」启动。
 3. 此版本使用临时签名，未经 Apple 公证。如果 macOS 提示无法验证开发者，请先核对发布页中的 SHA-256。
    确认下载来源可信后，可在「系统设置 → 隐私与安全性」中为 7note 选择「仍要打开」。
    https://github.com/Sherry0010/7note/releases/tag/v${VERSION}

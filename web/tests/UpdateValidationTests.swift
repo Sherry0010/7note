@@ -56,6 +56,34 @@ struct UpdateValidationTests {
         check(!accepted(), "unsealed app bundle")
         check(try run("/usr/bin/codesign", ["--force","--sign","-",app.path]) == 0, "sign temporary test bundle")
         check(accepted(), "signed native test bundle")
+        let apps = root.appendingPathComponent("Applications")
+        let installed = apps.appendingPathComponent("7note.app")
+        let products = root.appendingPathComponent("Products.noindex/7note.app")
+        try fm.createDirectory(at: apps, withIntermediateDirectories: true)
+        try fm.createDirectory(at: products.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: app, to: products)
+        func updatable(_ url: URL) -> Bool {
+            UpdateManager.canReplace(url, identifier: identifier, applications: [apps])
+        }
+        check(updatable(app) && !updatable(products), "standalone writable install vs build product")
+        try fm.copyItem(at: app, to: installed)
+        check(updatable(installed) && !updatable(app), "update the installed copy, never the duplicate")
+        check(UpdateManager.canReplace(app, identifier: "other.id", applications: [apps]),
+              "unrelated install does not redirect the updater")
+        let package = "7note-v99.8.7-arm64-update.zip"
+        let download = UpdateManager.githubReleasesPage + "/download/v99.8.7/" + package
+        let sha = String(repeating: "ab", count: 32)
+        func fallback(_ digest: String, url: String = "", draft: Bool = false) -> [String: Any]? {
+            manager.releaseInfo(["tag_name":"v99.8.7", "draft":draft, "prerelease":false,
+                                 "assets":[["state":"uploaded", "name":package, "digest":digest,
+                                            "browser_download_url":url.isEmpty ? download : url]]])
+        }
+        let verified = fallback("sha256:" + sha)
+        check(verified?["canAutoInstall"] as? Bool == true && verified?["sha256"] as? String == sha &&
+              verified?["downloadUrl"] as? String == download, "GitHub asset digest enables direct fallback")
+        check(fallback("sha256:") == nil && fallback("sha1:" + sha) == nil &&
+              fallback("sha256:" + sha, url: "https://example.invalid/package.zip") == nil &&
+              fallback("sha256:" + sha, draft: true) == nil, "refuse unsigned, unrelated or draft fallback")
         check(!accepted("99.8.8") && !accepted("") && !accepted("99.8.7junk"), "version differs from release")
         check(!manager.validApplication(app, identifier: "other", version: version), "wrong application")
         try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: exe.path)
@@ -126,7 +154,10 @@ struct UpdateValidationTests {
             let status = try run("/bin/sh", ["-c",body])
             let result = try? Data(contentsOf: target.appendingPathComponent("bundle"))
             let backups = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-                .filter { $0.lastPathComponent.hasPrefix("Test.app.old.") }
+                .filter { $0.lastPathComponent.hasPrefix(".7note-update.") }
+            check(backups.allSatisfy { backup in
+                (try? fm.contentsOfDirectory(atPath: backup.path).allSatisfy { !$0.hasSuffix(".app") }) == true
+            }, "no second app exposed after " + mode)
             switch mode {
             case "beforeExit", "beforeMove", "duringMove", "newExecutable", "targetSymlink":
                 check(status != 0 && !fm.fileExists(atPath: stage.appendingPathComponent("started").path),
@@ -148,11 +179,11 @@ struct UpdateValidationTests {
                 check(status != 0 && backups.count == 1 && fm.fileExists(atPath: stage.appendingPathComponent("user-file").path),
                       "ignore acknowledgement inside a replaced staging directory")
             case "replaced":
-                check(status != 0 && backups.count == 1 && fm.fileExists(atPath: backups[0].appendingPathComponent("7note.app/user-file").path)
+                check(status != 0 && backups.count == 1 && fm.fileExists(atPath: backups[0].appendingPathComponent("previous/user-file").path)
                       && (try? Data(contentsOf: stage.appendingPathComponent("saved/bundle"))) == old, "keep unrelated replacement and original")
             case "timeout":
-                check(status != 0 && backups.count == 1 && (try? Data(contentsOf: backups[0].appendingPathComponent("7note.app/bundle"))) == old,
-                      "keep a launchable backup on startup timeout")
+                check(status != 0 && backups.count == 1 && (try? Data(contentsOf: backups[0].appendingPathComponent("previous/bundle"))) == old,
+                      "retain the full original on startup timeout without registering a second app")
             default: fatalError("Unhandled test mode " + mode)
             }
         }

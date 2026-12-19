@@ -33,20 +33,19 @@ Edit local notes and SSH files, preview equations, revisit earlier versions and 
 
 </div>
 
-## What's new in v1.1.1
+## What's new in v1.1.2
 
-- **Saving and closing.** Save Markdown in place. Save As writes just the document. Closing tabs, windows or the app prompts for unsaved changes.
-- **Organize Images.** Copy is the default. Before removing originals, 7note checks the saved image references and keeps files still used by regular links in the note.
-- **SSH and export.** This release improves backup settings across windows, offline retries and server identity checks. It adds image checks for Word and PDF and fixes links around equations and several math delimiters. See the [changelog](CHANGELOG.md).
+- **One installation.** 7note keeps its app identifier and user data. Builds and rollback copies are less likely to appear as duplicate apps. Existing copies are left in place.
+- **In-app updates.** Check for updates even with no open window. If the feed fails, 7note can use the GitHub release asset's SHA-256 digest. Retry failed updates from the same panel. See the [changelog](CHANGELOG.md).
 
 ## Download and install
 
 This release requires an **Apple Silicon Mac (arm64)** running **macOS 13 or later**.
 
 1. Download the versioned Apple Silicon DMG from the [latest release](https://github.com/Sherry0010/7note/releases/latest). Run `shasum -a 256` followed by the file path and compare the result with that release’s `SHA256SUMS.txt`.
-2. **Before upgrading, save all changes, especially SSH documents, and quit the old app.** Open the DMG and drag `7note.app` to Applications.
+2. **From 1.1.0, upgrade manually once.** Its updater can hang during quit. Save all changes, especially SSH documents, and quit the old app. Drag `7note.app` from the DMG into Applications, choose Replace and eject the disk image. Open 7note from Applications.
 3. This build is ad hoc signed and has no Apple notarization. If macOS cannot verify the developer on first launch, confirm the download source and checksum before choosing **Open Anyway** for 7note in **System Settings → Privacy & Security**.
-4. After installation, choose **7note → 检查更新…** (Check for Updates) to get the [latest release from Sherry0010/7note](https://github.com/Sherry0010/7note/releases/latest). Automatic installation requires an HTTPS download and a valid SHA-256 checksum. If the checksum is missing, download the update from the release page. Starting with 1.1.1, the app also checks the app identifier, version, architecture and signature integrity. It keeps the previous app until the new editor is ready.
+4. **From 1.1.1 onwards**, choose **7note → Check for Updates → Update & Relaunch** in the installed app. Automatic installation requires a writable location, an HTTPS download and a valid SHA-256 checksum. The app checks the identifier, version, architecture and signature integrity. It keeps the previous app until the new editor is ready. If necessary, use the [release page](https://github.com/Sherry0010/7note/releases/latest) to upgrade manually.
 
 ## Version history and recovery
 
@@ -119,7 +118,7 @@ git clone https://github.com/Sherry0010/7note.git
 cd 7note
 npm --prefix web ci
 
-# Build build/7note.app for the current architecture
+# Build build/Products.noindex/7note.app for the current architecture
 ./scripts/build.sh
 
 # Or package the Apple Silicon ZIP and DMG

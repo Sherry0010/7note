@@ -82,6 +82,10 @@ function invoke<T = unknown>(action: string, payload?: unknown): Promise<T> {
 
 const LOCAL_STORAGE_KEY = '7note_session_v1';
 
+function updateFailure(error: unknown) {
+  return { ok: false, error: String(error) };
+}
+
 export const nativeBridge = {
   versions<T>(request: Record<string, unknown>): Promise<T> {
     if (!isNativeApp()) return Promise.reject(new Error('版本历史仅在 macOS 客户端可用'));
@@ -367,7 +371,7 @@ export const nativeBridge = {
 
   async checkUpdates(automatic = false): Promise<UpdateCheckResult> {
     if (!isNativeApp()) return { ok: true, hasUpdate: false, currentVersion: appVersion, latestVersion: appVersion };
-    return (await invoke<UpdateCheckResult>('checkUpdates', { automatic })) ?? { ok: false, error: 'Network error' };
+    return (await invoke<UpdateCheckResult>('checkUpdates', { automatic }).catch(updateFailure)) ?? { ok: false, error: 'Network error' };
   },
 
   async installUpdate(params: {
@@ -376,7 +380,8 @@ export const nativeBridge = {
     sha256?: string;
     htmlUrl?: string;
   }): Promise<{ ok: boolean; restarting?: boolean; openedBrowser?: boolean; cancelled?: boolean; error?: string }> {
-    return (await invoke<{ ok: boolean; restarting?: boolean; openedBrowser?: boolean; cancelled?: boolean; error?: string }>('installUpdate', params)) ?? { ok: false };
+    return (await invoke<{ ok: boolean; restarting?: boolean; openedBrowser?: boolean; cancelled?: boolean; error?: string }>('installUpdate', params)
+      .catch(updateFailure)) ?? { ok: false };
   },
 
   async cancelUpdate(): Promise<void> {

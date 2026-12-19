@@ -168,6 +168,7 @@ export interface UpdateCheckResult {
   htmlUrl?: string;
   sha256?: string;
   canAutoInstall?: boolean;
+  manualReason?: 'location';
   error?: string;
 }
 
@@ -188,6 +189,7 @@ export interface NativeCommand {
     | 'openSettings'
     | 'checkUpdates'
     | 'updateProgress'
+    | 'updateRestartCancelled'
     | 'toggleSidebar'
     | 'toggleFormatBar'
     | 'toggleImmersive'

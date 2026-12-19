@@ -153,7 +153,6 @@ class SevenNoteApp {
   // Auto-update state
   private updateRequest = 0;
   private pendingUpdate: UpdateCheckResult | null = null;
-  private updateModalOpen = false;
   private updateDownloading = false;
 
   private mdEditor: MarkdownEditor;
@@ -277,6 +276,7 @@ class SevenNoteApp {
   private elBtnLiveWatch = document.getElementById('btn-live-watch') as HTMLButtonElement;
   private elLiveWatchLabel = document.getElementById('live-watch-label')!;
   private elBtnCheckUpdates = document.getElementById('btn-check-updates') as HTMLButtonElement;
+  private elUpdateCheckStatus = document.getElementById('update-check-status')!;
   private elUpdateModalOverlay = document.getElementById('update-modal-overlay')!;
   private elUpdateCurVer = document.getElementById('update-cur-ver')!;
   private elUpdateNewVer = document.getElementById('update-new-ver')!;
@@ -2650,7 +2650,7 @@ class SevenNoteApp {
           this.closeTabContextMenu();
           return;
         }
-        if (this.updateModalOpen) {
+        if (this.pendingUpdate) {
           e.preventDefault();
           this.closeUpdateModal();
           return;
@@ -3613,7 +3613,7 @@ class SevenNoteApp {
     const change = this.external.get(tab);
     if (!change || this.closeToken || this.organizing || this.reloading.has(tab) ||
         this.mdEditor.pendingImages(tab).length || this.getActiveTab() !== tab || this.prompting || this.history?.isOpen ||
-        this.settingsOpen || this.sshModalMode !== 'none' || this.restoring || this.saving.has(tab) ||
+        this.settingsOpen || this.pendingUpdate || this.sshModalMode !== 'none' || this.restoring || this.saving.has(tab) ||
         (tab.remote && !tab.remote.connectionId)) return;
     if (!change.revision) {
       if (again && change.error) this.showToast(change.error);
@@ -3740,23 +3740,41 @@ class SevenNoteApp {
     }, 4500);
   }
 
+  private updateFeedback(message: string, failed = false): void {
+    // The editor's toast sits behind the settings overlay.
+    if (this.settingsOpen && this.activeSettingsTab === 'about') {
+      this.elUpdateCheckStatus.textContent = message;
+      this.elUpdateCheckStatus.classList.toggle('failed', failed);
+    } else this.showToast(message);
+  }
+
+  private updateLabel(element: HTMLElement, key: string): void {
+    // A language change in another window must preserve the current action.
+    element.dataset.i18n = key;
+    element.textContent = this.t(key);
+  }
+
   private async checkForUpdates(manual: boolean): Promise<void> {
-    if (this.updateDownloading || this.updateModalOpen || (!manual && this.elBtnCheckUpdates.disabled)) return;
+    if (this.pendingUpdate || this.closeToken || (!manual && this.elBtnCheckUpdates.disabled)) return;
     const request = ++this.updateRequest;
     if (manual) {
+      this.elUpdateCheckStatus.textContent = '';
       this.elBtnCheckUpdates.disabled = true;
-      this.elBtnCheckUpdates.textContent = this.t('about.checking');
+      this.updateLabel(this.elBtnCheckUpdates, 'about.checking');
+      if (!this.settingsOpen) this.showToast(this.t('about.checking'));
     }
     const res = await nativeBridge.checkUpdates(!manual);
     if (request !== this.updateRequest) return;
     if (manual) {
       this.elBtnCheckUpdates.disabled = false;
-      this.elBtnCheckUpdates.textContent = this.t('about.checkUpdate');
+      this.updateLabel(this.elBtnCheckUpdates, 'about.checkUpdate');
+      if (this.elToastText.textContent === this.t('about.checking')) this.elToast.classList.add('hidden');
     }
+    if (this.closeToken) return;
 
     if (!res.ok) {
       if (manual) {
-        this.showToast(this.t('update.checkFailed', { err: res.error || 'Network error' }));
+        this.updateFeedback(this.t('update.checkFailed', { err: res.error || 'Network error' }), true);
       }
       return;
     }
@@ -3764,81 +3782,86 @@ class SevenNoteApp {
     if (res.hasUpdate && res.latestVersion) {
       this.openUpdateModal(res);
     } else if (manual) {
-      this.showToast(this.t('update.upToDate', { v: res.currentVersion || appVersion }));
+      this.updateFeedback(this.t('update.upToDate', { v: res.currentVersion || appVersion }));
     }
   }
 
   private openUpdateModal(info: UpdateCheckResult): void {
     this.pendingUpdate = info;
-    this.updateModalOpen = true;
-    this.updateDownloading = false;
     this.closeSettings();
     this.elUpdateCurVer.textContent = `v${info.currentVersion || appVersion}`;
     this.elUpdateNewVer.textContent = `v${info.latestVersion || ''}`;
     this.elUpdateNotes.textContent = (info.notes || '').trim() || this.t('update.noNotes');
-    this.elUpdateProgressWrap.classList.add('hidden');
-    this.elUpdateProgressBar.style.width = '0%';
-    this.elBtnUpdateInstall.disabled = false;
-    this.elBtnUpdateInstall.textContent = info.canAutoInstall ? this.t('update.install') : this.t('update.openPage');
+    this.setUpdateStatus();
+    this.updateLabel(this.elBtnUpdateInstall, info.canAutoInstall ? 'update.install' : 'update.openPage');
     this.elUpdateModalOverlay.classList.remove('hidden');
+    this.elBtnUpdateLater.focus();
   }
 
-  private closeUpdateModal(): void {
-    if (!this.updateModalOpen) return;
+  private closeUpdateModal(restarting = false): void {
+    if (!this.pendingUpdate) return;
     if (this.updateDownloading) {
-      void nativeBridge.cancelUpdate();
+      void nativeBridge.cancelUpdate().catch(error => this.updateFeedback(this.t('update.installFailed', { err: String(error) }), true));
       this.updateDownloading = false;
     }
     this.pendingUpdate = null;
-    this.updateModalOpen = false;
     this.elUpdateModalOverlay.classList.add('hidden');
+    if (!restarting) void this.promptExternal(this.getActiveTab());
+  }
+
+  private setUpdateStatus(message = '', failed = false): void {
+    this.updateLabel(this.elBtnUpdateLater, this.updateDownloading ? 'update.cancel' : 'update.later');
+    this.elBtnUpdateInstall.disabled = this.updateDownloading;
+    this.elUpdateProgressBar.parentElement!.classList.toggle('hidden', !this.updateDownloading);
+    this.elUpdateProgressText.classList.toggle('failed', failed);
+    if (!message && !this.pendingUpdate?.canAutoInstall) {
+      this.updateLabel(this.elUpdateProgressText, this.pendingUpdate?.manualReason === 'location' ? 'update.location' : 'update.manual');
+    } else {
+      delete this.elUpdateProgressText.dataset.i18n;
+      this.elUpdateProgressText.textContent = message;
+    }
+    this.elUpdateProgressWrap.classList.toggle('hidden', !this.elUpdateProgressText.textContent);
   }
 
   private handleUpdateProgress(ratio: number): void {
-    const pct = Math.min(100, Math.max(0, Math.round(ratio * 100)));
+    if (!this.updateDownloading || !Number.isFinite(ratio)) return;
+    const pct = Math.min(100, Math.max(0, Math.floor(ratio * 100)));
     this.elUpdateProgressBar.style.width = `${pct}%`;
     this.elUpdateProgressText.textContent =
-      pct >= 100 ? this.t('update.installing') : this.t('update.downloading', { pct });
+      pct >= 100 ? this.t('update.verifying') : this.t('update.downloading', { pct });
   }
 
   private async startInstallUpdate(): Promise<void> {
     const info = this.pendingUpdate;
-    if (!info?.downloadUrl || this.updateDownloading) return;
+    if (!info || this.elBtnUpdateInstall.disabled || this.closeToken) return;
 
-    this.updateDownloading = true;
-    this.elBtnUpdateInstall.disabled = true;
-    this.elUpdateProgressWrap.classList.remove('hidden');
-    this.elUpdateProgressBar.style.width = '4%';
-    this.elUpdateProgressText.textContent = this.t('update.downloading', { pct: 0 });
+    this.updateDownloading = !!info.canAutoInstall;
+    this.elUpdateProgressBar.style.width = '0%';
+    if (this.updateDownloading) this.setUpdateStatus(this.t('update.downloading', { pct: 0 }));
+    else this.elBtnUpdateInstall.disabled = true;
 
     const res = await nativeBridge.installUpdate({
       version: info.latestVersion,
-      downloadUrl: info.downloadUrl,
-      sha256: info.sha256,
+      downloadUrl: info.downloadUrl ?? info.htmlUrl ?? '',
+      sha256: info.canAutoInstall ? info.sha256 : undefined,
       htmlUrl: info.htmlUrl,
     });
 
     if (this.pendingUpdate !== info) return;
     this.updateDownloading = false;
-    if (res.cancelled) {
-      this.closeUpdateModal();
-      return;
-    }
-    if (res.restarting) {
-      this.closeUpdateModal();
-      this.elUpdateProgressBar.style.width = '100%';
-      this.elUpdateProgressText.textContent = this.t('update.installing');
-    } else if (res.openedBrowser) {
-      this.closeUpdateModal();
+    if (res.cancelled || res.restarting || res.openedBrowser) {
+      this.closeUpdateModal(res.restarting);
     } else {
-      this.elBtnUpdateInstall.disabled = false;
-      this.elUpdateProgressWrap.classList.add('hidden');
-      this.showToast(this.t('update.installFailed', { err: res.error || 'Unknown error' }));
+      this.setUpdateStatus(this.t('update.installFailed', { err: res.error || 'Unknown error' }), true);
     }
   }
 
   private bindNativeCommands(): void {
     window.__sevenNoteCommand = (cmd: NativeCommand) => {
+      if (cmd.type === 'updateRestartCancelled') {
+        this.updateFeedback(this.t('update.cancelled'));
+        return;
+      }
       if (cmd.type === 'localFilesChanged') {
         if (Array.isArray(cmd.payload)) this.checkLocalFiles(cmd.payload);
         return;

@@ -29,6 +29,29 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }
     private let installation = InstallTarget(Bundle.main.bundleURL)
 
+    // Update the running copy only. Never silently switch to another install.
+    static func canReplace(_ app: URL, identifier: String?, applications: [URL]) -> Bool {
+        guard app.pathExtension.lowercased() == "app", let identifier,
+              !app.pathComponents.contains(where: { $0.hasSuffix(".noindex") || $0 == "AppTranslocation" }),
+              FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path),
+              let current = InstallTarget(app) else { return false }
+        for directory in applications {
+            let installed = directory.appendingPathComponent("7note.app")
+            if bundleInfo(installed, expected: identifier) != nil {
+                return InstallTarget(installed)?.directory == current.directory
+            }
+        }
+        return true
+    }
+
+    private var canReplaceRunningApp: Bool {
+        let fm = FileManager.default
+        return installation != nil && installation == InstallTarget(Bundle.main.bundleURL) &&
+            Self.canReplace(Bundle.main.bundleURL, identifier: Bundle.main.bundleIdentifier,
+                            applications: fm.urls(for: .applicationDirectory, in: .localDomainMask) +
+                                          fm.urls(for: .applicationDirectory, in: .userDomainMask))
+    }
+
     struct Download {
         let task: URLSessionDownloadTask
         let owner: String
@@ -49,7 +72,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }()
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.2"
     }
 
     // MARK: - SemVer Comparison
@@ -109,7 +132,16 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         ]
     }
 
-    func checkForUpdates(completion: @escaping ([String: Any]) -> Void) {
+    func checkForUpdates(completion reply: @escaping ([String: Any]) -> Void) {
+        func completion(_ info: [String: Any]) {
+            var result = info
+            if info["canAutoInstall"] as? Bool == true && !canReplaceRunningApp {
+                result["canAutoInstall"] = false
+                result["downloadUrl"] = info["htmlUrl"]
+                result["manualReason"] = "location"
+            }
+            reply(result)
+        }
         let customFeed = UserDefaults.standard.string(forKey: "sevenNote.customUpdateFeedURL")?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let feed = customFeed, let url = URL(string: feed), Self.isHTTPS(url) {
             fetchStaticFeed(url: url) { [weak self] result in
@@ -133,7 +165,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             if let result = result {
                 completion(result)
             } else {
-                self?.fetchGitHubWebLatest(completion: completion)
+                self?.fetchGitHubRelease(completion: completion)
             }
         }
     }
@@ -159,7 +191,41 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }.resume()
     }
 
-    /// Queries github.com/.../releases/latest with Accept: application/json (no api.github.com 60/hr IP rate limit!).
+    // GitHub also publishes SHA-256 digests. A missing CDN feed need not force a manual install.
+    func releaseInfo(_ json: [String: Any]) -> [String: Any]? {
+        guard let tag = json["tag_name"] as? String,
+              tag.range(of: #"\Av[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
+              json["draft"] as? Bool == false, json["prerelease"] as? Bool == false,
+              let assets = json["assets"] as? [[String: Any]] else { return nil }
+        let version = String(tag.dropFirst())
+        for name in ["7note-\(tag)-arm64-update.zip", "7note-\(tag)-arm64.zip"] {
+            let url = "\(Self.githubReleasesPage)/download/\(tag)/\(name)"
+            guard let asset = assets.first(where: { $0["name"] as? String == name }),
+                  asset["browser_download_url"] as? String == url,
+                  asset["state"] as? String == "uploaded",
+                  let digest = asset["digest"] as? String, digest.hasPrefix("sha256:"),
+                  Self.package(url, digest: String(digest.dropFirst(7))) != nil else { continue }
+            return updateInfo(version: version, download: url, digest: String(digest.dropFirst(7)),
+                              page: "\(Self.githubReleasesPage)/tag/\(tag)")
+        }
+        return nil
+    }
+
+    private func fetchGitHubRelease(completion: @escaping ([String: Any]) -> Void) {
+        let url = URL(string: "https://api.github.com/repos/\(Self.githubRepo)/releases/latest")!
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("7note/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        downloadSession.dataTask(with: req) { data, response, _ in
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, Self.isHTTPS(http.url),
+                  let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let info = self.releaseInfo(json) else {
+                self.fetchGitHubWebLatest(completion: completion)
+                return
+            }
+            completion(info)
+        }.resume()
+    }
+
     private func fetchGitHubWebLatest(completion: @escaping ([String: Any]) -> Void) {
         guard let url = URL(string: Self.githubLatestWebURL) else {
             completion(["ok": false, "currentVersion": currentVersion, "error": "Invalid update URL"])
@@ -177,15 +243,6 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             }
             guard let http = response as? HTTPURLResponse, Self.isHTTPS(http.url) else {
                 completion(["ok": false, "currentVersion": self.currentVersion, "error": "Network error"])
-                return
-            }
-            if http.statusCode == 404 {
-                completion([
-                    "ok": true,
-                    "hasUpdate": false,
-                    "currentVersion": self.currentVersion,
-                    "latestVersion": self.currentVersion,
-                ])
                 return
             }
             guard (200..<300).contains(http.statusCode),
@@ -215,12 +272,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         completion: @escaping ([String: Any]) -> Void
     ) {
         // Revalidate the bridge payload even if the UI previously offered installation.
-        let appURL = Bundle.main.bundleURL
         guard let package = Self.package(downloadURLString, digest: expectedSha256),
               let expectedVersion, isVersion(expectedVersion, newerThan: currentVersion),
-              appURL.pathExtension.lowercased() == "app",
-              let installation, installation == InstallTarget(appURL),
-              FileManager.default.isWritableFile(atPath: appURL.deletingLastPathComponent().path) else {
+              canReplaceRunningApp else {
             let opened = NSWorkspace.shared.open(Self.releasePage(htmlURLString))
             completion(opened ? ["ok": true, "openedBrowser": true] : ["ok": false, "error": "无法打开发行页面"])
             return
@@ -348,7 +402,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
 
         // Saving a draft can take minutes or cancel termination.
-        guard let installation, installation == InstallTarget(Bundle.main.bundleURL) else {
+        guard let installation, canReplaceRunningApp else {
             fail("原应用已变更，更新已停止。请重新打开应用后再检查更新。")
             return
         }
@@ -385,10 +439,12 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         NSApp.terminate(nil)
     }
 
-    @MainActor func cancelStagedRestart() {
-        guard let script = stagedRestart?.script else { return }
+    @discardableResult
+    @MainActor func cancelStagedRestart() -> String? {
+        guard let (owner, script) = stagedRestart else { return nil }
         stagedRestart = nil
         try? FileManager.default.removeItem(at: script.deletingLastPathComponent())
+        return owner
     }
 
     // Only applicationWillTerminate may launch the helper, after every editor
@@ -470,9 +526,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         original "$TARGET" || exit 1
         # Complete a possible cross-volume copy before moving the installed app.
         STAGE_ID=$(stat -f '%d:%i' "$STAGE") || exit 1
-        HOLD=$(mktemp -d "$TARGET.old.XXXXXX") || exit 1
-        BACKUP="$HOLD/7note.app"
-        NEXT="$HOLD/new.app"
+        HOLD=$(mktemp -d "$(dirname "$TARGET")/.7note-update.XXXXXX") || exit 1
+        BACKUP="$HOLD/previous"
+        NEXT="$HOLD/next"
         if ! mv "$NEWAPP" "$NEXT"; then
           original "$TARGET" && open -n "$TARGET"
           exit 1
