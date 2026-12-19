@@ -9,19 +9,24 @@ on:
       tag:
         description: 'Tag to create from main after verification (e.g. v1.1.2). Leave blank when running on a tag.'
         type: string
+      publish:
+        description: 'Publish from main after downloading and verifying the draft assets'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
-    # Tag pushes and manual runs still stop at a draft. Only an explicit
-    # "Publish 7note vX.Y.Z" commit on main can publish after asset verification.
+    # Publishing requires an explicit "Publish 7note vX.Y.Z" commit on main
+    # or a manual run on main with the publish option checked.
     if: >-
       github.repository == 'Sherry0010/7note' &&
       (github.ref_type == 'tag' || (github.ref == 'refs/heads/main' &&
       (inputs.tag != '' || startsWith(github.event.head_commit.message, 'Publish 7note v'))))
     runs-on: macos-15
+    concurrency: 7note-release
     env:
       TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
     steps:
@@ -65,7 +70,7 @@ jobs:
             "build/7note-$TAG-arm64.dmg" "build/7note-$TAG-arm64-update.zip" \
             build/7note-arm64.dmg build/latest.json build/SHA256SUMS.txt
       - name: Verify uploaded draft and publish the requested version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
