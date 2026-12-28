@@ -1,5 +1,19 @@
 # 更新日志 · Changelog
 
+## 1.1.5 · 2026-12-28
+
+- 修复 SSH 重连后部分图片只显示问号的问题。图片分批加载，失败时自动重试。也可以点击 SSH 侧栏的刷新按钮重试，保留未保存的文字、选区和撤销记录。
+- 在正文、公式编辑框和版本历史中，长公式的编号随公式横向滚动，不再遮挡内容。短公式仍居中，编号靠右。
+- 改善渲染模式下鼠标拖选文字的响应，修复标题首字被折叠按钮遮挡的问题。超长文档从文首快速跳到末尾后，立即反向跨段拖选仍可能短暂停顿。
+- 查找框可以独立撤销和重做，避免切换笔记后在查找框中撤销时误改正文。
+
+### English
+
+- Fixed images appearing as question marks after SSH reconnects. 7note loads images in small batches and retries failed requests. You can also click Refresh in the SSH sidebar without losing unsaved text, your selection or undo history.
+- Equation numbers scroll with long equations in the editor, live preview and version history. Short equations stay centered with their numbers on the right.
+- Improved mouse selection in the rendered editor and made the first character of headings easier to select. In very long notes, dragging backward across paragraphs immediately after jumping from the top to the end can still pause briefly.
+- Find now has its own undo and redo history so undoing a search after switching notes leaves the document intact.
+
 ## 1.1.4 · 2026-12-19
 
 - 修复渲染模式下粘贴或编辑有序列表时可能丢失代码块的问题。反复保存、关闭和重开文档时，列表中的多段正文保留原有缩进和空行。

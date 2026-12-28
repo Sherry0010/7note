@@ -1431,6 +1431,13 @@ body[data-appearance="dark"] .editor-scroll.format-painter-active .ProseMirror *
   caret-color: var(--g-accent);
 }
 
+/* :active also releases the override if the mouse is released outside the window. */
+.ProseMirror.is-selecting-text:active {
+  -webkit-user-modify: read-only;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 .tiptap p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;
@@ -1534,7 +1541,7 @@ body[data-appearance="dark"] .editor-scroll.format-painter-active .ProseMirror *
   top: 0;
   bottom: 0;
   left: 100%;
-  width: 8px;
+  width: 2px; /* Bridge the gutter without covering the first character. */
 }
 
 .heading-fold-btn svg {
@@ -2748,6 +2755,28 @@ body[data-appearance="dark"] .tiptap ul[data-type="taskList"] > li > label input
 
 .tiptap .math-block .katex-display {
   margin: 0;
+}
+
+/* Equal side tracks center short equations. The right track reserves the
+   actual tag width, so long equations scroll together with their number. */
+.katex-display > .katex > .math-numbered {
+  display: grid;
+  grid-template-columns: 1fr max-content 1fr;
+  align-items: baseline;
+  align-items: last baseline;
+}
+
+.math-numbered > .katex-html {
+  grid-column: 2;
+}
+
+.katex-display > .katex > .math-numbered > .katex-tag {
+  position: static;
+  justify-self: end;
+  margin-left: 1em;
+  /* Keep space past the last glyph at the scroll limit without shifting short tags. */
+  padding-right: 0.5em;
+  margin-right: -0.5em;
 }
 
 .math-placeholder {

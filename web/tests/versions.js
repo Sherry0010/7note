@@ -33,7 +33,8 @@ window.clearTimeout = id => { timers.delete(id); clear(id); };
 
 cmd('openFiles', [{ filePath: path, title: 'Sample.md', content: '# 试验记录' }]);
 cmd('toggleMode');
-const firstVersion = '# 第一版\n\n结果 $x=3$，H<sub>2</sub>O，10<sup>6</sup>';
+const firstVersion = '# 第一版\n\n结果 $x=3$，H<sub>2</sub>O，10<sup>6</sup>\n\n$$\n' +
+  'x + '.repeat(48) + 'y \\tag*{A.12}\n$$';
 edit(firstVersion);
 history();
 await check(() => versions().length === 2 && preview() === '试验记录', 'pre-edit snapshot');
@@ -42,7 +43,13 @@ $('version-name').value = '评审稿';
 $('version-note').value = '保留公式';
 $('version-submit').click();
 await check(() => versions()[0]?.textContent.includes('评审稿') && versions()[0].textContent.includes('保留公式'), 'named version');
-await check(() => $('version-preview').querySelector('.katex'), 'formula preview');
+await check(() => $('version-preview').querySelector('.math-inline .katex'), 'formula preview');
+await check(() => {
+  const block = $('version-preview').querySelector('.math-block');
+  const tag = block?.querySelector('.katex-tag');
+  return tag?.textContent === 'A.12' && block.scrollWidth > block.clientWidth &&
+    tag.getBoundingClientRect().left > [...block.querySelectorAll('.katex-base')].at(-1).getBoundingClientRect().right;
+}, 'history keeps a custom number clear of a long formula');
 await check(() => $('version-preview').querySelector('sub')?.textContent === '2' &&
   $('version-preview').querySelector('sup')?.textContent === '6', 'scientific units in history');
 $('version-source').click();

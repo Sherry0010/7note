@@ -159,7 +159,11 @@ export class RemoteMonitor {
 
   private applyImages(images: Record<string, RemoteStatus>) {
     const revisions: Record<string, string> = {};
-    for (const [path, state] of Object.entries(images)) revisions[path] = state.revision || 'missing';
+    for (const [path, state] of Object.entries(images)) {
+      // A transient stat error is not evidence that the image was removed.
+      if (state.revision) revisions[path] = state.revision;
+      else if (state.missing) revisions[path] = 'missing';
+    }
     this.events.images(revisions);
   }
 

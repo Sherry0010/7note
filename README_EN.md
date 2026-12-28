@@ -33,9 +33,9 @@ Edit local notes and SSH files, preview equations, revisit earlier versions and 
 
 </div>
 
-## About v1.1.4
+## About v1.1.5
 
-This release fixes missing code blocks and paragraphs in lists and preserves links with empty labels. Reopening a renamed local file brings its history with it. After you save a pasted image, the next scheduled or on-close backup records its relative path. See the [changelog](CHANGELOG.md) and the [latest release](https://github.com/Sherry0010/7note/releases/latest).
+After SSH reconnects, 7note loads images in small batches and retries failed requests. You can also click Refresh in the SSH sidebar. Equation numbers scroll with long equations, mouse selection is smoother in the rendered editor, and Find has its own undo and redo history. See the [changelog](CHANGELOG.md) and the [latest release](https://github.com/Sherry0010/7note/releases/latest).
 
 ## Editing tips
 

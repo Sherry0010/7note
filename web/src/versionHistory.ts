@@ -1,6 +1,6 @@
 import type { MarkdownToken } from '@tiptap/core';
 import { documentTokens, emptyParagraphs } from './blankParagraphs';
-import { renderKatexHTML } from './math';
+import { renderMath } from './math';
 import type { Version, VersionDocument } from './versions';
 import './versionHistory.css';
 
@@ -64,7 +64,7 @@ function renderTokens(parent: HTMLElement, tokens: MarkdownToken[], imageLabel: 
         break;
       case 'inlineMath': case 'blockMath': {
         const display = token.type === 'blockMath';
-        add(display ? 'div' : 'span', display ? 'math-block' : 'math-inline').innerHTML = renderKatexHTML(token.latex, display);
+        renderMath(add(display ? 'div' : 'span', display ? 'math-block' : 'math-inline'), token.latex, display);
         break;
       }
       case 'table': {

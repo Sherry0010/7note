@@ -2,18 +2,31 @@ import { type Attributes, type Command, type Editor, InputRule, Node, type NodeV
 import katex from 'katex';
 import { translate } from './i18n';
 
-export function renderKatexHTML(latex: string, displayMode: boolean): string {
+export function renderMath(target: HTMLElement, latex: string, displayMode: boolean, throwOnError = false): void {
   const trimmed = latex.trim();
   if (!trimmed) {
-    return `<span class="math-placeholder">${displayMode ? '点击输入 LaTeX 公式块…' : '公式'}</span>`;
+    target.innerHTML = `<span class="math-placeholder">${displayMode ? '点击输入 LaTeX 公式块…' : '公式'}</span>`;
+    return;
   }
-  return katex.renderToString(trimmed, {
+  target.innerHTML = katex.renderToString(trimmed, {
     displayMode,
     output: 'html',
-    throwOnError: false,
+    throwOnError,
     strict: false,
     trust: false,
   });
+  if (!displayMode) return;
+
+  // KaTeX emits several bases (and explicit line breaks) before a single tag
+  // or an align environment's tag column. Keep them together as one grid item.
+  const row = target.querySelector('.katex-display > .katex > .katex-html');
+  const tag = row?.lastElementChild;
+  if (!row || !tag?.classList.contains('katex-tag')) return;
+  const expression = document.createElement('span');
+  expression.className = 'katex-html'; // Preserve KaTeX's direct-child newline rules.
+  while (tag.previousSibling) expression.prepend(tag.previousSibling);
+  row.prepend(expression);
+  row.classList.add('math-numbered');
 }
 
 interface PopoverSession {
@@ -110,21 +123,9 @@ function openMathPopover(opts: OpenMathPopoverOptions): void {
       return;
     }
     try {
-      preview.innerHTML = katex.renderToString(val, {
-        displayMode: opts.displayMode,
-        output: 'html',
-        throwOnError: true,
-        strict: false,
-        trust: false,
-      });
+      renderMath(preview, val, opts.displayMode, true);
     } catch {
-      preview.innerHTML = katex.renderToString(val, {
-        displayMode: opts.displayMode,
-        output: 'html',
-        throwOnError: false,
-        strict: false,
-        trust: false,
-      });
+      renderMath(preview, val, opts.displayMode);
       preview.classList.add('has-error');
     }
   };
@@ -379,7 +380,7 @@ function mathNodeView(): NodeViewRenderer {
 
     const render = (latex: string) => {
       dom.dataset.latex = latex;
-      dom.innerHTML = renderKatexHTML(latex, block);
+      renderMath(dom, latex, block);
     };
     render(String(node.attrs.latex ?? ''));
     dom.addEventListener('click', event => {

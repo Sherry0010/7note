@@ -301,6 +301,7 @@ class SevenNoteApp {
 
     this.mdEditor = new MarkdownEditor({
       element: this.elEditorMount,
+      useNativeTextSelection: () => isNativeApp() && this.formatPainterMode === 'off',
       pasteSource: (source, caret) => {
         this.setViewMode('source');
         if (this.viewMode !== 'source') return;
@@ -1981,6 +1982,12 @@ class SevenNoteApp {
 
   private applyHistory(action: 'undo' | 'redo'): void {
     const focused = document.activeElement;
+    // WebKit's page-wide undo can reach an edit made in a different tab
+    // after replacing a dragged selection. Keep Find's history local.
+    if (focused instanceof HTMLInputElement && focused === this.elFindInput) {
+      if (this.fieldHistories.get(focused)?.move(action, focused)) this.runSearch(0);
+      return;
+    }
     if (this.activeOverlay) {
       if (focused instanceof HTMLInputElement) this.fieldHistories.get(focused)?.move(action, focused);
       return;
@@ -2008,12 +2015,16 @@ class SevenNoteApp {
     this.elBtnFind.classList.toggle('active', this.findOpen);
 
     if (this.findOpen) {
+      if (this.fieldHistories.get(this.elFindInput)?.text !== this.elFindInput.value) {
+        this.fieldHistories.set(this.elFindInput, new SourceHistory(this.elFindInput.value));
+      }
       this.elFindInput.focus();
       this.elFindInput.select();
       this.runSearch(0);
     } else {
       // Tiptap focuses on the next frame. A hidden search field must not receive Undo.
       this.elFindInput.blur();
+      this.fieldHistories.delete(this.elFindInput);
       this.search = this.mdEditor.setSearch('', 0);
       this.focusEditor();
     }
@@ -2711,11 +2722,15 @@ class SevenNoteApp {
       void this.toggleSshHostPopover();
     });
     this.elBtnSshRefresh.addEventListener('click', () => {
+      const tab = this.getActiveTab();
+      if (tab?.remote?.connectionId && this.viewMode === 'render' &&
+          (!this.activeSshHostId || this.activeSshHostId === tab.remote.hostId)) {
+        this.mdEditor.retryFailedImages();
+        if (!this.monitor.settings.images) void this.monitor.refreshImages(tab);
+      }
       if (this.activeSshHostId) {
         this.monitor.refresh(this.activeSshHostId);
         void this.resumeHostTabs(this.activeSshHostId);
-        const tab = this.getActiveTab();
-        if (tab?.remote && !this.monitor.settings.images) void this.monitor.refreshImages(tab);
         void this.loadSshDirectory(this.activeSshDir);
       } else {
         void this.refreshSshHosts();
@@ -2775,7 +2790,7 @@ class SevenNoteApp {
         history.rememberSelection(target, e.type === 'compositionstart');
       }
     };
-    for (const surface of [this.elSourceEditor, ...this.overlays]) {
+    for (const surface of [this.elSourceEditor, this.elFindInput, ...this.overlays]) {
       surface.addEventListener('compositionstart', trackHistory);
       surface.addEventListener('beforeinput', trackHistory);
       surface.addEventListener('input', trackHistory);
@@ -2834,7 +2849,8 @@ class SevenNoteApp {
       if (mod && !e.altKey && (key === 'z' || key === 'y')) {
         // Tiptap handles its own shortcuts first. Don't fall through to page-wide undo.
         if (e.defaultPrevented || e.isComposing) return;
-        if (!overlay && e.target !== this.elSourceEditor && e.target instanceof Element && e.target.matches('input, textarea')) return;
+        if (!overlay && e.target !== this.elSourceEditor && e.target !== this.elFindInput &&
+            e.target instanceof Element && e.target.matches('input, textarea')) return;
         e.preventDefault();
         this.applyHistory(key === 'y' || e.shiftKey ? 'redo' : 'undo');
         return;

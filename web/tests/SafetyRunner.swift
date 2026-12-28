@@ -3,6 +3,30 @@
 import AppKit
 import WebKit
 
+// Fail one image until WebKit makes a fresh request. Different dimensions
+// distinguish the old and new channels even when the path is unchanged.
+private final class RemoteImageFixture: NSObject, WKURLSchemeHandler {
+    var requests = [String]()
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        let url = task.request.url!
+        requests.append(url.absoluteString)
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems ?? []
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        if value("path") == "/retry.svg" && value("retry") == nil {
+            task.didFailWithError(URLError(.timedOut))
+            return
+        }
+        let width = value("host") == "first" ? 1 : 2
+        let data = Data("<svg xmlns='http://www.w3.org/2000/svg' width='\(width)' height='1'></svg>".utf8)
+        task.didReceive(URLResponse(url: url, mimeType: "image/svg+xml", expectedContentLength: data.count, textEncodingName: nil))
+        task.didReceive(data)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
 @main
 @MainActor
 final class SafetyRunner: NSObject, WKScriptMessageHandler {
@@ -25,6 +49,7 @@ final class SafetyRunner: NSObject, WKScriptMessageHandler {
     private var heldAction = ""
     private var heldReply: (() -> Void)?
     private var directories = [String]()
+    private let remoteImages = RemoteImageFixture()
 
     static func main() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -60,6 +85,9 @@ final class SafetyRunner: NSObject, WKScriptMessageHandler {
             source: "localStorage.setItem('sevenNote.lastAutoUpdateCheck', String(Date.now()))",
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.setURLSchemeHandler(LocalImageSchemeHandler(), forURLScheme: "localimg")
+        if CommandLine.arguments.contains("--images") {
+            config.setURLSchemeHandler(remoteImages, forURLScheme: "remoteimg")
+        }
         config.setURLSchemeHandler(AppSchemeHandler(webRoot: URL(fileURLWithPath: "web/dist", isDirectory: true)), forURLScheme: "app")
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 780), configuration: config)
         bridge.webView = view
@@ -120,6 +148,24 @@ final class SafetyRunner: NSObject, WKScriptMessageHandler {
             if connection == "other" { wrongHost += 1 }
         }
         switch action {
+        case "imageRequests": send(remoteImages.requests)
+        case "dragText":
+            // A JS MouseEvent cannot initiate WebKit's default text selection.
+            // Send the gesture directly to our offscreen test view.
+            guard let testWindow, let points = p["points"] as? [[Double]],
+                  points.count == 2, points.allSatisfy({ $0.count == 2 }) else {
+                finish("Invalid text drag")
+            }
+            func mouse(_ type: NSEvent.EventType, _ point: [Double]) -> NSEvent {
+                let location = view.convert(NSPoint(x: point[0], y: point[1]), to: nil)
+                return NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: testWindow.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+            }
+            view.mouseDown(with: mouse(.leftMouseDown, points[0]))
+            view.mouseDragged(with: mouse(.leftMouseDragged, points[1]))
+            view.mouseUp(with: mouse(.leftMouseUp, points[1]))
+            send(true)
         case "wait":
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(p["ms"] as? Int ?? 20)) { send(true) }
         case "progress":

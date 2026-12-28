@@ -376,4 +376,51 @@ check(remoteURLs.length === 2 && remoteURLs.every(url => url.protocol === 'remot
   cmd('save');
   await until(async () => (await disk(imageFile)) === imageText+'!' && !dirty(), 'editing another paragraph preserves units after undo');
 }
+{
+  cmd('syncPreferences', {ssh:{images:false, watch:false, reconnect:false}});
+  select(0);
+  cmd('toggleMode');
+  const text = '![ok](./ok.svg)\n\n![retry](./retry.svg)\n\n尾';
+  edit(text);
+  cmd('toggleMode');
+  const requests = async () => (await fixture({}, 'imageRequests')).map(url => new URL(url));
+  const decoded = width => displayed().length === 2 && displayed().every(img => img.complete && img.naturalWidth === width);
+  await until(() => decoded(1), 'a failed image recovers even with automatic refresh disabled');
+  const first = (await requests()).filter(url => url.searchParams.get('host') === 'first');
+  check(first.filter(url => url.searchParams.get('path') === '/ok.svg').length === 1 &&
+    first.some(url => url.searchParams.get('path') === '/retry.svg' && url.searchParams.has('retry')),
+    'only the failed image gets a fresh URL');
+  editor.commands.insertContentAt(editor.state.doc.content.size - 1, '!');
+  const before = editor.state.doc, selection = editor.state.selection;
+  await updateRemote({connection:'offline'});
+  await until(() => sel('.active .tab-remote-badge.offline'), 'disconnected with an unsaved image note');
+  await fixture({connection:'second'});
+  $('btn-ssh-refresh').click();
+  await until(() => decoded(2), 'same paths decode new bytes after a verified reconnect');
+  check(displayed().every(img => new URL(img.src).searchParams.get('host') === 'second') &&
+    editor.state.doc === before && editor.state.selection.eq(selection) && dirty(),
+    'reconnect preserves document, cursor and pending edits');
+  const urls = displayed().map(img => img.src);
+  let checked = false;
+  handler.postMessage = msg => {
+    if (msg.action !== 'sshCheckFiles' || !msg.payload.images.length) return send(msg);
+    checked = true;
+    receive(msg.id,{ok:true,files:{},images:{'/ok.svg':{error:'temporary stat failure'}}});
+  };
+  try {
+    cmd('syncPreferences',{ssh:{images:true,watch:false,reconnect:false}});
+    window.dispatchEvent(new Event('focus'));
+    await until(() => checked, 'check active remote image versions');
+    await wait(80);
+    check(decoded(2) && displayed().every((img,i) => img.src === urls[i]),
+      'a temporary stat error does not evict a valid image');
+  } finally { handler.postMessage = send; }
+  cmd('undo');
+  check(md() === text, 'image recovery leaves the previous edit undoable');
+  await updateRemote({connection:'other'});
+  await until(() => sel('.active .tab-change') && displayed().every(img => !img.hasAttribute('src')),
+    'a different identity cannot supply images to the old document');
+  check((await requests()).every(url => ['first','second'].includes(url.searchParams.get('host'))),
+    'no image request uses the offline placeholder or a different server');
+}
 return checks + ' image queue and move checks passed';

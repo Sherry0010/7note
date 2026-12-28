@@ -223,6 +223,70 @@ await until(async () => !dirty() && (await fixture({file:'Formula.md'})).file.co
   check(list.length === 3 && list.every(li=>getComputedStyle(li).display === 'list-item' && getComputedStyle(li).listStyleType !== 'none') &&
     list[1].getBoundingClientRect().top >= list[0].querySelector('p').getBoundingClientRect().bottom, 'numbered and bulleted lists keep their own lines');
 }
+{
+  const text = '# 标题\n\n开头选择中文 English 结束\n\n第二段继续选择文本';
+  await open('MouseSelection.md', text);
+  const view = editor.view, doc = editor.state.doc;
+  const position = (s) => {
+    let found;
+    doc.descendants((node, pos) => {
+      if (node.isText && node.text.includes(s)) found = pos + node.text.indexOf(s);
+    });
+    return found;
+  };
+  const point = pos => {
+    const r = view.coordsAtPos(pos);
+    return [Math.round(r.left), Math.round((r.top + r.bottom) / 2)];
+  };
+  const drag = async (from, to) => {
+    // The bridge acknowledges event delivery before WebKit processes mouseup.
+    let released = false;
+    document.addEventListener('mouseup', () => { released = true; }, {once:true});
+    await fixture({points:[point(from), point(to)]}, 'dragText');
+    await until(() => released && editor.state.selection.anchor === from && editor.state.selection.head === to,
+      'WebKit drag keeps direction and endpoint ' + from + ' to ' + to);
+  };
+  view.focus();
+  const [left, top] = point(1);
+  const firstGlyph = document.elementFromPoint(left + 1, top);
+  check(firstGlyph?.closest('h1') && !firstGlyph.closest('button'), 'heading disclosure leaves the first glyph selectable');
+  const start = position('选择中文'), end = position(' English');
+  const hit = view.posAtCoords;
+  let hits = 0;
+  let tracking = false;
+  document.addEventListener('mousedown', () => {
+    tracking = view.dom.classList.contains('is-selecting-text');
+  }, {once:true});
+  try {
+    view.posAtCoords = function(coords) { hits++; return hit.call(this, coords); };
+    await drag(start, end);
+    check(window.getSelection().toString() === '选择中文' && !hits, 'native drag avoids duplicate pointer hit tests');
+    check(tracking && view.dom.isContentEditable && !view.dom.classList.contains('is-selecting-text'),
+      'a native drag returns to editing on mouseup');
+    await drag(position('继续'), position('结束'));
+    check(!dirty() && editor.state.doc === doc, 'reverse cross-paragraph drag leaves content unchanged');
+  } finally { view.posAtCoords = hit; }
+
+  cmd('toggleFind');
+  $('find-input').value = '选择';
+  $('find-input').dispatchEvent(new InputEvent('input', {bubbles:true}));
+  const decorations = name => editor.state.plugins.find(p=>p.key.startsWith(name)).props.decorations(editor.state);
+  const folds = decorations('sevenNoteHeadingFold'), marks = decorations('sevenNoteSearch');
+  editor.commands.setTextSelection({from:start, to:end});
+  check(marks.find().length === 2 && marks === decorations('sevenNoteSearch') &&
+    folds === decorations('sevenNoteHeadingFold'), 'selection reuses search and heading decorations');
+  $('find-next').click();
+  check(marks !== decorations('sevenNoteSearch'), 'changing the active match refreshes the highlights');
+  $('find-input').value = '';
+  $('find-close').click();
+  view.focus();
+  await drag(start, end);
+  check(view.dom.isContentEditable && view.hasFocus() && document.execCommand('insertText', false, '替换'),
+    'the editor accepts input immediately after a drag');
+  await until(() => editor.getMarkdown() === text.replace('选择中文','替换'), 'typing replaces only the dragged text');
+  cmd('undo');
+  check(editor.state.doc.eq(doc), 'undo restores the dragged text in one step');
+}
 for (const [index, viaTab] of [[0,false],[1,false],[2,true]]) {
   await open('Columns'+index+'.md','| L | C | R |\n| :--- | :---: | ---: |\n| A | B | C |\n| D | E | F |');
   let cursor;
@@ -291,10 +355,17 @@ editor.commands.insertContentAt(4,'X');
 cmd('toggleFind');
 await wait(100);
 $('find-input').focus();
-$('find-input').value='search';
 check(document.activeElement === $('find-input'),'focus is on find input');
 cmd('undo');
 check(editor.getMarkdown() === 'ABCX','native undo in find leaves the document alone');
+document.execCommand('insertText', false, 'ABC');
+check($('find-count').textContent === '1 / 1', 'Find matches typed text after editing another document');
+cmd('undo');
+check(!$('find-input').value && $('find-count').textContent === '0 / 0' && editor.getMarkdown() === 'ABCX',
+  'undo after replacing selected text stays in Find and refreshes match count');
+$('find-input').dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+check($('find-input').value === 'ABC' && $('find-count').textContent === '1 / 1' &&
+  sel('.ProseMirror .search-match-active')?.textContent === 'ABC', 'keyboard redo in Find restores only the search');
 $('find-close').click();
 editor.view.focus();
 await wait(70);
@@ -433,6 +504,46 @@ changeFormula('unused','block');
 cancelMath();
 check(sel('.ProseMirror .math-block') && !dirty(), 'Escape preserves an existing empty block');
 {
+  const long = 'x_i + '.repeat(40) + 'y \\tag{4-8}';
+  const short = 'E = mc^2 \\tag{4-9}';
+  const original = '$$\n' + long + '\n$$\n\n$$\n' + short + '\n$$\n\n尾';
+  await open('NumberedMath.md', original);
+  const [wide, narrow] = document.querySelectorAll('.ProseMirror .math-block');
+  wide.click();
+  await document.fonts.ready;
+  for (const [box, label] of [[wide, 'editor'], [sel('.math-popover-preview'), 'live preview']]) {
+    const tag = box.querySelector('.katex-tag');
+    const last = [...box.querySelectorAll('.katex-base')].at(-1);
+    check(box.scrollWidth > box.clientWidth && tag?.textContent === '(4-8)' &&
+      tag.getBoundingClientRect().left > last.getBoundingClientRect().right + 4,
+      label + ' places the number beyond the entire long formula');
+    box.scrollLeft = box.scrollWidth;
+    const end = tag.getBoundingClientRect(), bounds = box.getBoundingClientRect();
+    check(end.left > last.getBoundingClientRect().right + 4 && end.left >= bounds.left && end.right <= bounds.right + 1,
+      label + ' scrolls to the complete number without overlap');
+  }
+  cancelMath();
+  const parts = narrow.querySelectorAll('.katex-base');
+  const bounds = narrow.getBoundingClientRect();
+  const center = (parts[0].getBoundingClientRect().left + parts[parts.length - 1].getBoundingClientRect().right) / 2;
+  check(Math.abs(center - (bounds.left + bounds.right) / 2) < 1 &&
+    narrow.querySelector('.katex-tag').getBoundingClientRect().right > bounds.right - 24,
+    'a short formula remains centered with its number on the right');
+  cmd('toggleMode');
+  check(!dirty() && source.value === original, 'inspecting numbered formulas preserves the original Markdown');
+  cmd('toggleMode');
+  const aligned = '\\begin{align}\na &= ' + long + ' \\\\\nb &= c \\tag{4-9}\n\\end{align}';
+  changeFormula(aligned, 'block');
+  const preview = sel('.math-popover-preview');
+  const numbers = preview.querySelector('.katex-tag');
+  check(numbers?.textContent.includes('(4-8)(4-9)') &&
+    numbers.getBoundingClientRect().left > preview.querySelector('.katex-base').getBoundingClientRect().right,
+    'live edits keep both align numbers clear of the widest row');
+  cmd('save');
+  await until(async () => !dirty() && (await fixture({file:'NumberedMath.md'})).file.content === original.replace(long, aligned),
+    'saving a numbered multiline equation changes only its LaTeX');
+}
+{
   const file = 'InlineBreaks.md', original = '$x$\n\n' + '段落\n\n'.repeat(60) + '尾';
   await open(file, original);
   changeFormula('x +\ny');
@@ -552,7 +663,7 @@ const mockSession = message => {
   else if (action === 'chooseNotesDir') receive(id, {path:'/fixture'});
   else if (action === 'setDefaultMarkdownApp') {
     receive(id, {ok:setDefault, error:setDefault ? undefined : 'fixture error', isDefaultMarkdownApp:setDefault,
-      notesDir:'', pdfDir:'', docxDir:'', defaultAppName:'fixture', appVersion:'1.1.4'});
+      notesDir:'', pdfDir:'', docxDir:'', defaultAppName:'fixture', appVersion:'1.1.5'});
   } else forward(message);
 };
 handler.postMessage = mockSession;

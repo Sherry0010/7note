@@ -90,6 +90,15 @@ final class SSHManager {
         let endpoint: SSHEndpoint
         let identity: String
         let directory: URL
+        // All windows share the master's session limit. Leave room for health
+        // checks, saves and directory reads when a whole note reconnects.
+        let imageQueue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "7note.remoteImages"
+            queue.qualityOfService = .userInitiated
+            queue.maxConcurrentOperationCount = 2
+            return queue
+        }()
         var directoryKey: String { "verified:\(profile):\(identity)" }
         var socket: String { directory.appendingPathComponent("socket").path }
         var fields: [String: Any] {
@@ -996,6 +1005,10 @@ final class SSHManager {
 
     // MARK: - Remote images
 
+    fileprivate func imageQueue(for handle: String) -> OperationQueue? {
+        channel(handle: handle)?.imageQueue
+    }
+
     private final class CachedImage {
         let revision: String
         let data: Data
@@ -1024,12 +1037,15 @@ final class SSHManager {
             sys.exit(1)
     """#
 
-    func fetchRemoteImageData(hostId: String, remotePath: String) -> (data: Data, ext: String)? {
+    func fetchRemoteImageData(hostId: String, remotePath: String, checkedRevision: String? = nil) -> (data: Data, ext: String)? {
         let ext = URL(fileURLWithPath: remotePath).pathExtension.lowercased()
-        guard ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].contains(ext) else { return nil }
+        guard isCurrent(hostId), ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].contains(ext) else { return nil }
 
         let key = "\(hostId)\u{0}\(remotePath)" as NSString
         let cached = images.object(forKey: key)
+        // The editor's batched stat can arrive just after the first load.
+        // Reuse only bytes for that exact revision on the same live channel.
+        if let cached, cached.revision == checkedRevision { return (cached.data, ext) }
         let payload = ["path": remotePath, "cached": cached?.revision ?? ""]
         guard let input = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         let res = runRemoteCommand(hostId: hostId, remoteShell: "python3 -I -B -X utf8 -c \(shQuote(Self.imageScript))",
@@ -1150,7 +1166,7 @@ final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
 
     // WebKit can cancel a task when the tab changes or an image version updates.
     // Both delegate callbacks and all response callbacks are on the main thread.
-    private var pending = Set<ObjectIdentifier>()
+    private var pending: [ObjectIdentifier: Operation] = [:]
     private static let mimeMap: [String: String] = [
         "png": "image/png",
         "jpg": "image/jpeg",
@@ -1172,15 +1188,19 @@ final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        guard let queue = SSHManager.shared.imageQueue(for: hostId) else {
+            urlSchemeTask.didFailWithError(URLError(.notConnectedToInternet))
+            return
+        }
+        let revision = exportHost == nil ? comps.queryItems?.first(where: { $0.name == "rev" })?.value : nil
         let id = ObjectIdentifier(urlSchemeTask)
-        pending.insert(id)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: path).flatMap {
+        let operation = BlockOperation {
+            let result = SSHManager.shared.fetchRemoteImageData(hostId: hostId, remotePath: path, checkedRevision: revision).flatMap {
                 self.validate?($0.data) == false ? nil : $0
             }
             DispatchQueue.main.async {
-                guard self.pending.contains(id) else { return }
-                defer { self.pending.remove(id) }
+                guard self.pending[id] != nil else { return }
+                defer { self.pending[id] = nil }
                 guard SSHManager.shared.isCurrent(hostId), let fetched = result, let mime = Self.mimeMap[fetched.ext],
                       let resp = HTTPURLResponse(url: reqURL, statusCode: 200, httpVersion: nil, headerFields: [
                         "Content-Type": mime, "Content-Length": String(fetched.data.count), "Cache-Control": "no-store"
@@ -1189,13 +1209,15 @@ final class RemoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
                     return
                 }
                 urlSchemeTask.didReceive(resp)
-                if self.pending.contains(id) { urlSchemeTask.didReceive(fetched.data) }
-                if self.pending.contains(id) { urlSchemeTask.didFinish() }
+                if self.pending[id] != nil { urlSchemeTask.didReceive(fetched.data) }
+                if self.pending[id] != nil { urlSchemeTask.didFinish() }
             }
         }
+        pending[id] = operation
+        queue.addOperation(operation)
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
-        pending.remove(ObjectIdentifier(urlSchemeTask))
+        pending.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.cancel()
     }
 }

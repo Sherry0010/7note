@@ -249,6 +249,20 @@ interface SearchState {
 
 const searchPluginKey = new PluginKey<SearchState>('sevenNoteSearch');
 
+// ProseMirror asks for decorations on every selection update. Neither of
+// these plugins depends on the cursor once its state has been applied.
+function cachedDecorations<T>(key: PluginKey<T>, build: (doc: DocNode, value: T) => DecorationSet) {
+  let last: { doc: DocNode; value: T; decorations: DecorationSet } | undefined;
+  return (state: EditorState) => {
+    const value = key.getState(state);
+    if (value === undefined) return DecorationSet.empty;
+    if (last?.doc !== state.doc || last.value !== value) {
+      last = { doc: state.doc, value, decorations: build(state.doc, value) };
+    }
+    return last.decorations;
+  };
+}
+
 export function findText(content: string | DocNode, query: string, index = 0): SearchState {
   const matches: SearchState['matches'] = [];
   if (!query) return { query, matches, activeIndex: 0 };
@@ -295,16 +309,15 @@ const SearchHighlight = Extension.create({
           },
         },
         props: {
-          decorations(state) {
-            const s = searchPluginKey.getState(state);
-            if (!s || !s.matches.length) return DecorationSet.empty;
+          decorations: cachedDecorations(searchPluginKey, (doc, s) => {
+            if (!s.matches.length) return DecorationSet.empty;
             const decorations = s.matches.map((m, i) =>
               Decoration.inline(m.from, m.to, {
                 class: i === s.activeIndex ? 'search-match-active' : 'search-match',
               }),
             );
-            return DecorationSet.create(state.doc, decorations);
-          },
+            return DecorationSet.create(doc, decorations);
+          }),
         },
       }),
     ];
@@ -369,22 +382,27 @@ function intersectsFold(blocks: TopBlockInfo[], index: number, from: number, to:
 
 function unfoldRange(blocks: TopBlockInfo[], folded: Set<number>, from: number, to = from): Set<number> {
   if (folded.size === 0) return folded;
-  let changed = false;
-  const next = new Set(folded);
+  let next: Set<number> | undefined;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (!b.foldable || !next.has(b.pos)) continue;
+    if (b.pos >= to) break;
+    if (!b.foldable || !folded.has(b.pos)) continue;
     if (intersectsFold(blocks, i, from, to)) {
+      next ??= new Set(folded);
       next.delete(b.pos);
-      changed = true;
     }
   }
-  return changed ? next : folded;
+  return next ?? folded;
 }
 
 const HeadingFold = Extension.create({
   name: 'headingFold',
   addProseMirrorPlugins() {
+    let index: { doc: DocNode; blocks: TopBlockInfo[] } | undefined;
+    const blocksFor = (doc: DocNode) => {
+      if (index?.doc !== doc) index = { doc, blocks: inspectTopLevelBlocks(doc) };
+      return index.blocks;
+    };
     return [
       new Plugin<Set<number>>({
         key: headingFoldPluginKey,
@@ -392,6 +410,12 @@ const HeadingFold = Extension.create({
           init: () => new Set<number>(),
           apply(tr, prev, _oldState, newState) {
             const meta = tr.getMeta(headingFoldPluginKey) as HeadingFoldMeta | undefined;
+            if (!meta && !prev.size) return prev;
+            if (!tr.docChanged && !meta) {
+              if (!tr.selectionSet) return prev;
+              const { from, to } = newState.selection;
+              return unfoldRange(blocksFor(newState.doc), prev, from, to);
+            }
             let next = prev;
             if (tr.docChanged && prev.size > 0) {
               const mapped = new Set<number>();
@@ -404,7 +428,7 @@ const HeadingFold = Extension.create({
               next = mapped;
             }
 
-            const blocks = inspectTopLevelBlocks(newState.doc);
+            const blocks = blocksFor(newState.doc);
             const foldablePosSet = new Set(blocks.filter((b) => b.foldable).map((b) => b.pos));
 
             if (next.size > 0) {
@@ -455,9 +479,8 @@ const HeadingFold = Extension.create({
           },
         },
         props: {
-          decorations(state) {
-            const folded = headingFoldPluginKey.getState(state) ?? new Set<number>();
-            const blocks = inspectTopLevelBlocks(state.doc);
+          decorations: cachedDecorations(headingFoldPluginKey, (doc, folded) => {
+            const blocks = blocksFor(doc);
             if (blocks.length === 0) return DecorationSet.empty;
 
             const decorations: Decoration[] = [];
@@ -514,7 +537,7 @@ const HeadingFold = Extension.create({
                       const livePos = $p.depth > 0 ? $p.before(1) : blk.pos;
                       const tr = view.state.tr;
                       if (!isFolded) {
-                        const curBlocks = inspectTopLevelBlocks(view.state.doc);
+                        const curBlocks = blocksFor(view.state.doc);
                         const { from, to } = view.state.selection;
                         // On collapse-all the outermost matching heading stays visible.
                         const heading = curBlocks.find((b, i) => b.foldable && (e.altKey || b.pos === livePos) &&
@@ -569,8 +592,8 @@ const HeadingFold = Extension.create({
               }
             }
 
-            return DecorationSet.create(state.doc, decorations);
-          },
+            return DecorationSet.create(doc, decorations);
+          }),
         },
       }),
     ];
@@ -674,13 +697,61 @@ function resolveDisplayImageSrc(rawSrc: string, baseDir: string | null, remoteHo
 
 let activeImageBaseDir: string | null = null;
 let activeRemoteHostId: string | null = null;
-const imageSources = new WeakMap<HTMLImageElement, { raw: string; url: string }>();
+interface ImageSource {
+  raw: string;
+  url: string;
+  revision?: string;
+  retries: number;
+  timer?: number;
+  retryAfter?: number;
+}
+const imageSources = new WeakMap<HTMLImageElement, ImageSource>();
+const retryDelays = [500, 1500, 4000];
+let retryId = 0;
+
+function loadRemoteImage(img: HTMLImageElement, source: ImageSource, retry = false): void {
+  window.clearTimeout(source.timer);
+  source.timer = undefined;
+  source.retryAfter = Date.now() + 30_000;
+  const url = new URL(source.url);
+  if (retry) {
+    // Bypass both WebKit's failed URL and the native checked-revision fast path.
+    url.searchParams.delete('rev');
+    url.searchParams.set('retry', String(++retryId));
+  } else if (source.revision) {
+    url.searchParams.set('rev', source.revision);
+  }
+  // URLComponents reads '+' literally, unlike URLSearchParams.
+  img.src = url.href.replace(/\+/g, '%20');
+}
+
+function retryRemoteImage(img: HTMLImageElement): void {
+  const source = imageSources.get(img);
+  if (!source?.url.startsWith('remoteimg://') || source.timer !== undefined ||
+      source.revision === 'missing' || source.retries >= retryDelays.length) return;
+  const host = new URL(source.url).searchParams.get('host');
+  if (!host || host === 'offline' || host !== activeRemoteHostId) return;
+  source.timer = window.setTimeout(() => {
+    source.timer = undefined;
+    if (imageSources.get(img) !== source || host !== activeRemoteHostId ||
+        !img.isConnected || img.closest('.hidden') || !img.complete || img.naturalWidth) return;
+    source.retries++;
+    loadRemoteImage(img, source, true);
+  }, retryDelays[source.retries]);
+}
 
 function setImageSource(img: HTMLImageElement, raw: string): void {
   const url = resolveDisplayImageSrc(raw, activeImageBaseDir, activeRemoteHostId);
-  // A width/alt edit must not drop the revision from a refreshed preview.
-  if (imageSources.get(img)?.url !== url) img.src = url;
-  imageSources.set(img, { raw, url });
+  const previous = imageSources.get(img);
+  // Width and alt edits must not reset the revision or a pending retry.
+  if (previous?.url === url) {
+    previous.raw = raw;
+    return;
+  }
+  window.clearTimeout(previous?.timer);
+  imageSources.set(img, { raw, url, retries: 0 });
+  if (activeRemoteHostId === 'offline' && url.startsWith('remoteimg://')) img.removeAttribute('src');
+  else img.src = url;
 }
 
 type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
@@ -760,6 +831,7 @@ const GeminiImage = (owner: MarkdownEditor) => Image.extend({
 
       const img = document.createElement('img');
       img.draggable = false;
+      img.addEventListener('error', () => retryRemoteImage(img));
 
       const badge = document.createElement('span');
       badge.className = 'image-size-badge';
@@ -894,6 +966,8 @@ const GeminiImage = (owner: MarkdownEditor) => Image.extend({
           return true;
         },
         destroy() {
+          window.clearTimeout(imageSources.get(img)?.timer);
+          imageSources.delete(img);
           if (frame.classList.contains('is-resizing')) owner.cancelImageResize?.();
         },
         selectNode() {
@@ -1235,8 +1309,24 @@ function looksLikeMarkdown(text: string): boolean {
   return /(^#{1,6}\s|^>\s|^[-*+]\s|^\d+\.\s|^```|^~~~|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]*\]\([^)]+\)|^\|.+\||\$[^\s$][^$\n]*\$|\$\$|\\\(.*\\\)|\\\[[\s\S]*\\\])/m.test(text);
 }
 
+// In long documents WebKit's editable selection processing gets slower the
+// farther the drag is from the beginning. Keep the same DOM and selection,
+// but use WebKit's read-only text tracking for the duration of the press.
+function trackTextDrag(dom: HTMLElement) {
+  const controller = new AbortController();
+  const finish = () => {
+    dom.classList.remove('is-selecting-text');
+    controller.abort();
+  };
+  for (const type of ['mouseup', 'mousedown', 'pointercancel', 'dragstart', 'keydown', 'blur']) {
+    window.addEventListener(type, finish, { capture: true, signal: controller.signal });
+  }
+  dom.classList.add('is-selecting-text');
+}
+
 export interface MarkdownEditorOptions {
   element: HTMLElement;
+  useNativeTextSelection: () => boolean;
   unsafeEdit: () => void;
   pasteSource: (source: string, caret: number) => void;
   onUpdate: () => void;
@@ -1483,6 +1573,28 @@ export class MarkdownEditor {
       content: '',
       contentType: 'markdown',
       editorProps: {
+        handleDOMEvents: {
+          mousedown: (view, event) => {
+            // Let WebKit track ordinary text drags and sync through selectionchange.
+            // Returning true skips ProseMirror's per-move hit tests without cancelling
+            // the browser's default selection. Keep editor-specific gestures in PM.
+            if (!opts.useNativeTextSelection() || view.composing || event.button !== 0 ||
+                event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return false;
+            const target = event.target;
+            if (!(target instanceof HTMLElement) || !target.isContentEditable ||
+                !target.closest('p, h1, h2, h3, h4, h5, h6') ||
+                target.closest('table, a, button, input, label, [draggable="true"]')) return false;
+
+            // PM can mistake a click at document start for WebKit resetting the
+            // caret on focus. Let PM place that caret itself.
+            if (view.dom.firstElementChild?.contains(target)) {
+              const hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
+              if (!hit || hit.pos <= TextSelection.atStart(view.state.doc).from) return false;
+            }
+            if (event.detail === 1 && view.hasFocus()) trackTextDrag(view.dom);
+            return true;
+          },
+        },
         handleClick: (_view, _pos, event) => {
           const anchor = (event.target as HTMLElement | null)?.closest('a');
           if (anchor && (event.metaKey || event.ctrlKey)) {
@@ -1588,19 +1700,14 @@ export class MarkdownEditor {
     activeRemoteHostId = hostId;
   }
 
-  private *remoteImages(): Generator<{ img: HTMLImageElement; path: string; url: URL }> {
-    if (!activeRemoteHostId) return;
+  private *remoteImages(): Generator<{ img: HTMLImageElement; path: string; source: ImageSource }> {
+    if (!activeRemoteHostId || activeRemoteHostId === 'offline') return;
     for (const img of this.editor.view.dom.querySelectorAll<HTMLImageElement>('.image-node img')) {
-      const src = imageSources.get(img)?.url;
-      if (!src?.startsWith('remoteimg://')) continue;
-      let url: URL;
-      try {
-        url = new URL(src);
-      } catch {
-        continue;
-      }
+      const source = imageSources.get(img);
+      if (!source?.url.startsWith('remoteimg://')) continue;
+      const url = new URL(source.url);
       const path = url.searchParams.get('path');
-      if (url.searchParams.get('host') === activeRemoteHostId && path?.startsWith('/')) yield { img, path, url };
+      if (url.searchParams.get('host') === activeRemoteHostId && path?.startsWith('/')) yield { img, path, source };
     }
   }
 
@@ -1608,6 +1715,15 @@ export class MarkdownEditor {
     for (const img of this.editor.view.dom.querySelectorAll<HTMLImageElement>('.image-node img')) {
       const src = imageSources.get(img);
       if (src) setImageSource(img, src.raw);
+    }
+    this.retryFailedImages();
+  }
+
+  retryFailedImages(): void {
+    for (const {img, source} of this.remoteImages()) {
+      if (!img.complete || img.naturalWidth) continue;
+      source.retries = 0;
+      loadRemoteImage(img, source, true);
     }
   }
 
@@ -1617,13 +1733,23 @@ export class MarkdownEditor {
 
   // Change only the node view. Neither the stored link nor the undo/dirty state changes.
   refreshRemoteImages(revisions: Record<string, string>): void {
-    for (const { img, path, url } of this.remoteImages()) {
+    for (const { img, path, source } of this.remoteImages()) {
       const rev = revisions[path];
-      if (!rev) continue;
-      url.searchParams.set('rev', rev);
-      // URLComponents on macOS reads '+' as a literal plus, unlike URLSearchParams.
-      const next = url.href.replace(/\+/g, '%20');
-      if (img.src !== next || (rev !== 'missing' && img.complete && !img.naturalWidth)) img.src = next;
+      // A reconnect also starts a version check. Don't cancel an in-flight
+      // read to fetch the same file a second time. The next poll revalidates it.
+      if (!rev || !img.complete) continue;
+      if (source.revision === rev) {
+        // A long interruption may outlast the quick retries without changing
+        // the file. Only retry on a successful poll, at most once per 30s.
+        if (rev !== 'missing' && !img.naturalWidth && source.timer === undefined &&
+            source.retryAfter !== undefined && Date.now() >= source.retryAfter) {
+          loadRemoteImage(img, source, true);
+        }
+        continue;
+      }
+      source.revision = rev;
+      source.retries = 0;
+      loadRemoteImage(img, source);
     }
   }
 
